@@ -22,10 +22,10 @@ class WhisperService : Service() {
     private val unload = Runnable { synchronized(lock) { release() } }
 
     private val binder = object : IWhisper.Stub() {
-        override fun state(): Int = when {
-            model.ready -> 0
-            model.progress() != null -> 2
-            else -> 1
+        override fun state(): Int {
+            if (model.ready) return 0
+            if (model.progress() != null) return 2
+            return if (model.ready) 0 else 1
         }
 
         override fun hear(sound: ParcelFileDescriptor, lang: String?): String? {
@@ -35,7 +35,7 @@ class WhisperService : Service() {
             synchronized(lock) {
                 main.removeCallbacks(unload)
                 try {
-                    if (ctx == 0L) ctx = Native.load(model.file.path)
+                    if (ctx == 0L) ctx = Native.load(model.file?.path ?: return null)
                     if (ctx == 0L) return null
                     return Native.hear(ctx, samples, lang.orEmpty())?.toString(Charsets.UTF_8)
                 } finally {

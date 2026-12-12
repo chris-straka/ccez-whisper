@@ -14,46 +14,65 @@ import java.security.MessageDigest
  * on with the app closed, then checked against its hash.
  */
 class Model(private val context: Context) {
-    val file: File get() = File(context.getExternalFilesDir(null), NAME)
-    private val part: File get() = File(context.getExternalFilesDir(null), "$NAME.part")
+    val file: File? get() = context.getExternalFilesDir(null)?.resolve(NAME)
     private val prefs = context.getSharedPreferences("model", Context.MODE_PRIVATE)
     private val downloads = context.getSystemService(DownloadManager::class.java)
 
-    val ready: Boolean get() = file.exists()
+    val ready: Boolean get() = file?.let { it.isFile && it.length() > 0 } == true
+    val problem: String? get() = prefs.getString("problem", null)
 
-    /** The download under way: its bytes so far and in all; null when none. */
-    fun progress(): Pair<Long, Long>? {
+    private fun finishRequest(problem: String?): Pair<Long, Long>? {
+        prefs.edit().remove("download").putString("problem", problem).apply()
+        return null
+    }
+
+    /** Both the activity and service can observe a completed request. Finalize it once. */
+    fun progress(): Pair<Long, Long>? = synchronized(downloadLock) {
         val id = prefs.getLong("download", -1L).takeIf { it >= 0 } ?: return null
-        downloads.query(DownloadManager.Query().setFilterById(id)).use { c ->
-            if (!c.moveToFirst()) return null
-            val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-            if (status == DownloadManager.STATUS_FAILED) {
-                prefs.edit().remove("download").apply()
-                return null
+        try {
+            val target = file ?: return finishRequest("Storage unavailable")
+            val cursor = downloads.query(DownloadManager.Query().setFilterById(id))
+                ?: return finishRequest("Download unavailable")
+            cursor.use { c ->
+                if (!c.moveToFirst()) return finishRequest("Download interrupted")
+                when (c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
+                    DownloadManager.STATUS_FAILED -> finishRequest("Download failed")
+                    DownloadManager.STATUS_SUCCESSFUL -> {
+                        val part = File(target.path + ".part")
+                        val ok = ready || installModel(part, target) { sha256(it) == SHA256 }
+                        finishRequest(if (ok) null else "Couldn’t verify or save model")
+                    }
+                    else -> {
+                        val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                        val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                        done.coerceAtLeast(0) to total.coerceAtLeast(SIZE)
+                    }
+                }
             }
-            val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-            val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-            if (status == DownloadManager.STATUS_SUCCESSFUL) finish()
-            return done to total.coerceAtLeast(SIZE)
+        } catch (_: Exception) {
+            // A transient query failure is not permission to start a second writer.
+            prefs.edit().putString("problem", "Can’t check download").apply()
+            null
         }
     }
 
-    fun download() {
-        if (ready || progress() != null) return
-        part.delete()
-        val request = DownloadManager.Request(Uri.parse(URL))
-            .setTitle("Whisper model")
-            .setDestinationUri(Uri.fromFile(part))
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
-        prefs.edit().putLong("download", downloads.enqueue(request)).apply()
-    }
-
-    /** A finished download becomes the model once its hash matches. */
-    @Synchronized
-    private fun finish() {
-        if (!part.exists()) return
-        prefs.edit().remove("download").apply()
-        if (sha256(part) == SHA256) part.renameTo(file) else part.delete()
+    fun download() = synchronized(downloadLock) {
+        if (ready || prefs.getLong("download", -1L) >= 0) return@synchronized
+        try {
+            val target = checkNotNull(file)
+            val part = File(target.path + ".part")
+            check(!part.exists() || part.delete())
+            val request = DownloadManager.Request(Uri.parse(URL))
+                .setTitle("Whisper model")
+                .setDestinationUri(Uri.fromFile(part))
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+            val id = downloads.enqueue(request)
+            check(id >= 0)
+            prefs.edit().putLong("download", id).remove("problem").apply()
+        } catch (_: Exception) {
+            finishRequest("Couldn’t start download")
+        }
+        Unit
     }
 
     private fun sha256(f: File): String {
@@ -70,9 +89,20 @@ class Model(private val context: Context) {
     }
 
     companion object {
+        private val downloadLock = Any()
         const val NAME = "ggml-large-v3-turbo-q8_0.bin"
         const val URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$NAME"
         const val SHA256 = "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"
         const val SIZE = 874_188_075L
     }
+}
+
+internal fun installModel(part: File, file: File, verified: (File) -> Boolean): Boolean = try {
+    if (!part.isFile || part.length() == 0L) false
+    else if (!verified(part)) {
+        part.delete()
+        false
+    } else part.renameTo(file)
+} catch (_: Exception) {
+    false
 }

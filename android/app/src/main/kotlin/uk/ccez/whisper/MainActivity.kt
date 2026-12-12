@@ -22,6 +22,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,13 +48,15 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun Screen(model: Model) {
     var ready by remember { mutableStateOf(model.ready) }
+    val scope = rememberCoroutineScope()
+    var problem by remember { mutableStateOf(model.problem) }
     var progress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     LaunchedEffect(Unit) {
         while (true) {
-            withContext(Dispatchers.IO) {
-                progress = model.progress()
-                ready = model.ready
-            }
+            val state = withContext(Dispatchers.IO) { Triple(model.progress(), model.ready, model.problem) }
+            progress = state.first
+            ready = state.second
+            problem = state.third
             delay(1000)
         }
     }
@@ -72,7 +76,12 @@ private fun Screen(model: Model) {
                 LinearProgressIndicator(progress = { p.first.toFloat() / p.second }, modifier = Modifier.fillMaxWidth())
                 Text("${p.first / 1_000_000} of ${p.second / 1_000_000} MB", style = MaterialTheme.typography.bodySmall)
             }
-            else -> Button(onClick = { model.download() }) { Text("Download · 874 MB") }
+            else -> {
+                problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Button(onClick = { scope.launch(Dispatchers.IO) { model.download() } }) {
+                    Text(if (problem == null) "Download · 874 MB" else "Retry")
+                }
+            }
         }
     }
 }
