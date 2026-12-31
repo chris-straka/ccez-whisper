@@ -1,6 +1,6 @@
 package uk.ccez.whisper
 
-/** No new downloads on upgrade. Nano has a single owner in Keys. */
+/** Stable files and pinned downloads for the shared speech engines. */
 internal enum class Weights(
     val id: String, val title: String, val size: Long, val hash: String,
     val filename: String, private val source: String,
@@ -19,11 +19,12 @@ internal enum class Weights(
     Nano(
         "cohere-nano", "Cohere Transcribe 2 Nano", 527_797_280L,
         "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
-        "", "",
+        "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        "handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11",
     );
 
     val preferences get() = if (this == Whisper) "model" else id
-    val url get() = "https://huggingface.co/$source/$filename".also { check(this != Nano) }
+    val url get() = "https://huggingface.co/$source/$filename"
     val alignment get() = if (this == Whisper) "dtw" else "word"
     fun limit(timed: Boolean) = 32_000 * if (timed || this == Whisper) 35 else 600
     fun accepts(lang: String) = lang.isEmpty() || lang == "auto" ||

@@ -2,6 +2,7 @@ package uk.ccez.whisper
 
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
@@ -9,14 +10,34 @@ import java.security.MessageDigest
 
 private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
-/** Only the existing pinned Nano from signed Keys. Never request a key or a writable handle. */
+/** Read-only fallback during an upgrade, including older versions of Keys. */
 internal object SharedNano {
-    @Suppress("DEPRECATION")
-    private fun descriptor(context: Context): ParcelFileDescriptor? {
-        val uri = Uri.parse("content://uk.ccez.keys.keyring")
+    private val uri = Uri.parse("content://uk.ccez.keys.keyring")
+
+    private fun response(context: Context): Bundle? {
         if (context.packageManager.resolveContentProvider(uri.authority!!, 0)?.packageName != KEYS ||
             !context.trusts(KEYS)) return null
-        return context.contentResolver.call(uri, "v1.nano", null, null)?.getParcelable("weights")
+        return context.contentResolver.call(uri, "v1.nano", null, null)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun descriptor(context: Context): ParcelFileDescriptor? = response(context)?.getParcelable("weights")
+
+    enum class Legacy { NONE, READY, PENDING }
+
+    /** Old keyboards manage their own download. Do not race them for a second copy. */
+    @Suppress("DEPRECATION")
+    fun legacy(context: Context): Legacy {
+        if (!context.trusts(KEYS)) return Legacy.NONE
+        return runCatching {
+            val response = response(context) ?: return Legacy.PENDING
+            val ready = response.getParcelable<ParcelFileDescriptor>("weights")?.use { it.statSize == Weights.Nano.size }
+            when {
+                ready == true -> Legacy.READY
+                response.getBoolean("managed") -> Legacy.NONE
+                else -> Legacy.PENDING
+            }
+        }.getOrDefault(Legacy.PENDING)
     }
 
     fun available(context: Context): Boolean = runCatching {

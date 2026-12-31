@@ -10,7 +10,7 @@ class SpeechTest {
         assertEquals(874_188_075L, Weights.Whisper.size)
         assertEquals(2_352_361_856L, Weights.Full.size)
         assertTrue(Weights.Full.url.endsWith("/cohere-transcribe-2.0-Q8_0.gguf"))
-        assertTrue(runCatching { Weights.Nano.url }.isFailure)
+        assertTrue(Weights.Nano.url.endsWith("/cohere-transcribe-2.0-nano-Q8_0.gguf"))
         assertEquals(3, Weights.entries.map { it.preferences }.distinct().size)
         assertNull(Weights.find("auto"))
         assertNull(Weights.find(null))

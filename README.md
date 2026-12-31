@@ -9,16 +9,29 @@ of inactivity unloads the current one. No recordings leave the phone.
 | ID | Timings | Weight storage |
 | --- | --- | --- |
 | `whisper` | DTW segment bounds | Existing Whisper large-v3-turbo Q8 file, 874 MB |
-| `cohere-nano` | Aligned words | Read-only 528 MB file from Keys |
+| `cohere-nano` | Aligned words | 528 MB, held in Models |
 | `cohere` | Aligned words | Optional Transcribe 2 Q8 file, 2.35 GB |
 
-Open Models to see availability. Speech downloads start only on a tap, use the
-Android download manager and require the expected length and SHA-256.
-Keys manages its own Nano download. Models checks the pinned Keys signer and
-verifies the descriptor from `v1.nano` before loading it. The native reader
-duplicates the verified file descriptor directly. It uses the same mechanism
-to read the bundled Silero detector from an anonymous memory file.
-No second Nano download, exported filesystem path or API key is needed.
+Open Models to check availability and download speech models. Downloads
+use Android’s download manager and require the expected length and SHA-256.
+An enabled keyboard can also request Nano on an unmetered connection.
+
+On upgrade, Keys can offer its existing Nano file to Models. Models reads a
+read-only descriptor from the signed keyboard, verifies the size and SHA-256,
+and installs the file atomically in private storage. The transfer needs about
+528 MB free temporarily. Keys retires its copy only after a successful receipt.
+If interrupted, retrying verifies an existing copy before acknowledging it.
+An older keyboard can still lend its file to Models for offline decoding.
+
+## DeepSeek defaults
+
+The signed Models provider at `content://uk.ccez.whisper.models` stores
+the phone’s Flash and Pro IDs together. The active pair is visible in Models.
+Signed clients can call `v1.deepseek` with no arguments for the last valid
+pair (`flash`, `pro`). Only signed Keys can seed an empty cache or publish
+a pair from the Mac’s vocabulary sync. A startup seed cannot replace a
+previous sync. A missing pair yields an empty response. The provider
+receives no API keys, grants, prompts, vocabulary or server addresses.
 
 ## Speech interfaces
 

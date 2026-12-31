@@ -53,11 +53,10 @@ internal object Speech {
     private var current: Weights? = null
 
     fun state(context: Context, weights: Weights): Int {
-        if (weights == Weights.Nano) return if (SharedNano.available(context)) 0 else 1
         val model = Model(context, weights)
         if (model.ready) return 0
         if (model.progress() != null) return 2
-        return if (model.ready) 0 else 1
+        return if (model.ready || (weights == Weights.Nano && SharedNano.available(context))) 0 else 1
     }
 
     private fun release() {
@@ -84,7 +83,11 @@ internal object Speech {
                 whisper != 0L
             }
             Weights.Full -> Cohere.open(context, checkNotNull(file).path)
-            Weights.Nano -> SharedNano.open(context)
+            Weights.Nano -> {
+                val nano = Model(context, weights)
+                if (nano.ready) Cohere.open(context, checkNotNull(nano.file).path)
+                else SharedNano.open(context)
+            }
         }
         if (loaded) current = weights
         return loaded
