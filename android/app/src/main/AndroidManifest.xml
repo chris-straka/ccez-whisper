@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="uk.ccez.keys" />
+        <package android:name="uk.ccez.tube" />
+    </queries>
 
     <application
         android:label="@string/app_name"
@@ -16,6 +20,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".ModelsService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="uk.ccez.whisper.SPEECH" />
+            </intent-filter>
+        </service>
         <service
             android:name=".WhisperService"
             android:exported="true">

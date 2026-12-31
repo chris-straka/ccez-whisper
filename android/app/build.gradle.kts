@@ -3,10 +3,27 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val nativeNdk = "28.2.13676358"
+val cohereDir = layout.projectDirectory.dir("src/main/rust/cohere")
+val cohereBuild = layout.buildDirectory.dir("cohere")
+val cohereNdk = androidComponents.sdkComponents.sdkDirectory.map { it.dir("ndk/$nativeNdk") }
+
+// Separate CMake trees keep the two versions of ggml out of each other's builds.
+val buildCohere = tasks.register<Exec>("buildCohere") {
+    workingDir(cohereDir)
+    inputs.files(fileTree(cohereDir) { exclude("target/**") })
+    inputs.property("ndkVersion", nativeNdk)
+    outputs.dir(cohereBuild.map { it.dir("jniLibs") })
+    commandLine("bash", "build-android.sh", cohereNdk.get().asFile, cohereBuild.get().asFile)
+}
+
 android {
     namespace = "uk.ccez.whisper"
     compileSdk = 37
-    ndkVersion = "28.2.13676358"
+    ndkVersion = nativeNdk
+    sourceSets.getByName("main") {
+        jniLibs.directories.add(cohereBuild.get().dir("jniLibs").asFile.absolutePath)
+    }
 
     defaultConfig {
         applicationId = "uk.ccez.whisper"
@@ -55,6 +72,8 @@ android {
         aidl = true
     }
 }
+
+tasks.named("preBuild") { dependsOn(buildCohere) }
 
 dependencies {
     implementation(libs.androidx.core.ktx)
