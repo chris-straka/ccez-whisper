@@ -27,18 +27,18 @@ internal class Model(private val context: Context, val weights: Weights = Weight
     fun progress(): Pair<Long, Long>? = synchronized(downloadLock) {
         val id = prefs.getLong("download", -1L).takeIf { it >= 0 } ?: return null
         try {
-            val target = file ?: return finishRequest("Storage unavailable")
-            val cursor = downloads.query(DownloadManager.Query().setFilterById(id))
-                ?: return finishRequest("Download unavailable")
+            // Unavailable storage or a null cursor says nothing about the
+            // DownloadManager job. Keep its ID so a retry checks the same job.
+            val target = checkNotNull(file)
+            val cursor = checkNotNull(downloads.query(DownloadManager.Query().setFilterById(id)))
             cursor.use { c ->
                 if (!c.moveToFirst()) return finishRequest("Download interrupted")
                 when (c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
                     DownloadManager.STATUS_FAILED -> finishRequest("Download failed")
                     DownloadManager.STATUS_SUCCESSFUL -> {
-                        val part = staged ?: return finishRequest("Storage unavailable")
+                        val part = checkNotNull(staged)
                         val ok = ready || if (weights == Weights.Nano) {
-                            try { part.inputStream().use { importNano(it, target, weights.size, weights.hash) } }
-                            finally { part.delete() }
+                            installNanoDownload(part, target, weights.size, weights.hash)
                         } else installModel(part, target) { it.length() == weights.size && sha256(it) == weights.hash }
                         finishRequest(if (ok) null else "Couldn’t verify or save model")
                     }
@@ -120,6 +120,16 @@ internal fun installModel(part: File, file: File, verified: (File) -> Boolean): 
     } else !file.isDirectory && part.renameTo(file)
 } catch (_: Exception) {
     false
+}
+
+/** A completed download has no active writer. Report a failed import as
+ * terminal so Retry can replace a missing or damaged staging file. */
+internal fun installNanoDownload(part: File, target: File, size: Long, hash: String): Boolean = try {
+    part.inputStream().use { importNano(it, target, size, hash) }
+} catch (_: java.io.IOException) {
+    false
+} finally {
+    part.delete()
 }
 
 /** A source app may retire its copy only after the entire file is verified and
