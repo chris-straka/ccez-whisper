@@ -38,6 +38,11 @@ No second Nano download, exported filesystem path or API key is needed.
   the complete `text`. Use that field for characters without a reliable
   time. Preserve measured word starts for replay. Untimed replies are plain
   text. Cohere's clean dictation mode accepts up to 600 seconds.
+* For both Cohere variants, the bundled Silero VAD checks for speech
+  locally. Silent input succeeds with an empty string for dictation or
+  empty `text` and `segments` for timing. Long pauses keep their original
+  position on the recording. Detection may amplify quiet audio in memory.
+  Recognition always receives original samples.
 * Both [Cohere speech models](https://docs.cohere.com/v2/docs/transcribe)
   support en, fr, de, it, es, pt, el, nl, pl, zh (Mandarin), ja, ko, vi
   and ar. Use Whisper for other languages. No engine switch is automatic.
@@ -45,10 +50,14 @@ No second Nano download, exported filesystem path or API key is needed.
 ## Build
 
 The existing Kotlin service and whisper.cpp JNI bridge share the app with
-a Rust JNI wrapper for Cohere. The pinned transcribe.cpp CPU build uses
+a Rust recognizer also used by desktop Models. JNI is optional for the
+desktop build. The pinned transcribe.cpp CPU build uses
 a separate CMake tree with private native symbols. Keep the whisper.cpp
 submodule initialized. Install the ARM64 Rust Android target, JDK, Android SDK
-and NDK listed in the app, CMake, Ninja, jq, rsync and patch on the worker.
+and NDK listed in the app, CMake, Ninja, jq, rsync, patch, curl and
+sha256sum or shasum on the worker. The build verifies the 1.24 MB
+[Silero detector](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf)
+against its pinned SHA-256 before packaging the asset.
 The Gradle preBuild task invokes the native build. Run unit tests and
 assemble the debug APK through the workspace Android build tool.
 
@@ -69,6 +78,7 @@ assemble the debug APK through the workspace Android build tool.
 
 ## Licence
 
-MIT (LICENSE). Whisper and whisper.cpp are MIT licensed. The app downloads
-model files separately. See the [Cohere model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+MIT (LICENSE). Whisper and whisper.cpp are MIT licensed. The APK includes the
+MIT-licensed Silero VAD with its license and conversion notice.
+The speech recognition weights are managed separately. See the [Cohere model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
 for the terms of those weights.

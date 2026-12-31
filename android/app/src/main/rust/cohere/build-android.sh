@@ -8,12 +8,37 @@ mkdir -p "$work/source" "$work/jniLibs/arm64-v8a"
 export CARGO_TARGET_DIR="$work/target"
 export TRANSCRIBE_DIR="$work/install"
 
+# Ship one offline detector for both Cohere variants. Never bundle an
+# unverified download, including from an existing build directory.
+mkdir -p "$work/assets"
+name=silero-vad-v6.2-F32.gguf
+asset="$work/assets/$name"
+sha=0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6
+hash=(shasum -a 256)
+if command -v sha256sum >/dev/null; then hash=(sha256sum); fi
+verified() {
+    [[ -f "$1" && "$("${hash[@]}" "$1" | awk '{print $1}')" == "$sha" ]]
+}
+if ! verified "$asset"; then
+    tmp=$(mktemp "$work/vad.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    local_model="$HOME/Library/Application Support/hex/models/$name"
+    if verified "$local_model"; then
+        cp "$local_model" "$tmp"
+    else
+        curl -fsSL --retry 3 --max-time 90 -o "$tmp" \
+            "https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/a9b2d61c20ae4ddf3644edb34969e8185a485448/$name"
+    fi
+    verified "$tmp" || { echo "Silero VAD checksum mismatch" >&2; exit 1; }
+    mv "$tmp" "$asset"
+fi
+
 # Use exactly the same revision for the C++ core and its safe Rust bindings.
 manifest=$(cargo metadata --locked --format-version 1 --filter-platform "$target" |
     jq -er '.packages[] | select(.name == "transcribe-cpp-sys") | .manifest_path')
 src=$(dirname "$manifest")
 rsync -a "$src"/{CMakeLists.txt,cmake,ggml,include,src} "$work/source/"
-# The Keys patch keeps only Cohere v2 and disables spawning a debugger on Android.
+# Keep Cohere v2 and Silero, and disable spawning a debugger on Android.
 patch -d "$work/source" -p1 -N -t -F0 < cohere-only.patch
 cmake -G Ninja -S "$work/source" -B "$work/native" \
     -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \

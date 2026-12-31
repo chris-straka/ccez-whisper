@@ -61,8 +61,8 @@ internal object SharedNano {
                 total += count
             }
             if (total != Weights.Nano.size || digest.digest().hex() != Weights.Nano.hash) return false
-            if (ram == null) Cohere.open(direct)
-            else ParcelFileDescriptor.dup(ram).use { Cohere.open("/proc/self/fd/${it.fd}") }
+            if (ram == null) Cohere.open(context, direct)
+            else ParcelFileDescriptor.dup(ram).use { Cohere.open(context, "/proc/self/fd/${it.fd}") }
         } finally {
             if (ram != null) Os.close(ram)
         }

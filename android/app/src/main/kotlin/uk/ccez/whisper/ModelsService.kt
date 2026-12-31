@@ -99,7 +99,7 @@ internal object Speech {
                 whisper = Native.load(checkNotNull(file).path)
                 whisper != 0L
             }
-            Weights.Full -> Cohere.open(checkNotNull(file).path)
+            Weights.Full -> Cohere.open(context, checkNotNull(file).path)
             Weights.Nano -> SharedNano.open(context)
         }
         if (loaded) current = weights

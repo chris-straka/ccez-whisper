@@ -14,6 +14,7 @@ val buildCohere = tasks.register<Exec>("buildCohere") {
     inputs.files(fileTree(cohereDir) { exclude("target/**") })
     inputs.property("ndkVersion", nativeNdk)
     outputs.dir(cohereBuild.map { it.dir("jniLibs") })
+    outputs.dir(cohereBuild.map { it.dir("assets") })
     commandLine("bash", "build-android.sh", cohereNdk.get().asFile, cohereBuild.get().asFile)
 }
 
@@ -22,6 +23,7 @@ android {
     compileSdk = 37
     ndkVersion = nativeNdk
     sourceSets.getByName("main") {
+        assets.directories.add(cohereBuild.get().dir("assets").asFile.absolutePath)
         jniLibs.directories.add(cohereBuild.get().dir("jniLibs").asFile.absolutePath)
     }
 

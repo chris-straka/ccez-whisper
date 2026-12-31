@@ -1,6 +1,6 @@
 --- a/src/transcribe-arch.cpp
 +++ b/src/transcribe-arch.cpp
-@@ -123,14 +123,2 @@
+@@ -123,14 +123,3 @@
      static const Arch * const k_archs[] = {
 -        &parakeet::arch,     &cohere::arch,
 -        &canary::arch,       &qwen3_asr::arch,
@@ -14,6 +14,7 @@
 -        &granite5_ctc::arch, &ecapa_tdnn::arch,
 -        &silero_vad::arch,   &smart_turn::arch,
 -        &sava::arch,         &nemotron3_diar::arch,
++        &silero_vad::arch,
          &cohere_v2::arch,
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
