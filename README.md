@@ -15,8 +15,9 @@ of inactivity unloads the current one. No recordings leave the phone.
 Open Models to see availability. Speech downloads start only on a tap, use the
 Android download manager and require the expected length and SHA-256.
 Keys manages its own Nano download. Models checks the pinned Keys signer and
-verifies the descriptor from `v1.nano` before loading it. If Android prohibits
-reopening that descriptor by path, the loader uses an anonymous memory file.
+verifies the descriptor from `v1.nano` before loading it. The native reader
+duplicates the verified file descriptor directly. It uses the same mechanism
+to read the bundled Silero detector from an anonymous memory file.
 No second Nano download, exported filesystem path or API key is needed.
 
 ## Speech interfaces
@@ -70,7 +71,9 @@ The service checks the client package and certificate on every transaction.
   never requests a download. Failure, missing models or input or output over
   65,536 UTF-16 units return null. Models keeps one active translator,
   serializes calls, and closes it after two idle minutes. It does not log,
-  store or transmit the text.
+  store or transmit the text. ML Kit’s native debug output includes source
+  and translated sentences. A process-local log filter blocks that tag
+  before creating the translator.
 
 ## Build
 

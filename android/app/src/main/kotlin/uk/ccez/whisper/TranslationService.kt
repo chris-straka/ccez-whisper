@@ -51,6 +51,8 @@ private object MlKit : TranslationBackend {
     }
 
     override fun open(from: String, to: String): TranslationPair {
+        // Fail closed if the process-local ML Kit log filter cannot be installed.
+        System.loadLibrary("translation_privacy")
         val client = Translation.getClient(
             TranslatorOptions.Builder().setSourceLanguage(from).setTargetLanguage(to).build()
         )

@@ -38,7 +38,8 @@ manifest=$(cargo metadata --locked --format-version 1 --filter-platform "$target
     jq -er '.packages[] | select(.name == "transcribe-cpp-sys") | .manifest_path')
 src=$(dirname "$manifest")
 rsync -a "$src"/{CMakeLists.txt,cmake,ggml,include,src} "$work/source/"
-# Keep Cohere v2 and Silero, and disable spawning a debugger on Android.
+cp android-model-fd.h "$work/source/src/"
+# Keep Cohere v2 and Silero, read their descriptors directly and disable debugger spawning.
 patch -d "$work/source" -p1 -N -t -F0 < cohere-only.patch
 cmake -G Ninja -S "$work/source" -B "$work/native" \
     -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
@@ -49,7 +50,7 @@ cmake -G Ninja -S "$work/source" -B "$work/native" \
     -DTRANSCRIBE_BUILD_SHARED=OFF -DTRANSCRIBE_INSTALL=ON \
     -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF \
     -DTRANSCRIBE_BUILD_TOOLS=OFF -DTRANSCRIBE_USE_OPENMP=OFF \
-    -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16+i8mm
+    -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
 cmake --build "$work/native" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 cmake --install "$work/native" --prefix "$TRANSCRIBE_DIR"
 

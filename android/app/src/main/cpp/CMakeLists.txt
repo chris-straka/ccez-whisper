@@ -16,3 +16,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../../../third_party/whisper.
 
 add_library(ccez_whisper SHARED whisper_jni.cpp)
 target_link_libraries(ccez_whisper whisper log)
+
+# Keep translation independent of the speech runtimes and their CPU requirements.
+add_library(translation_privacy SHARED translation_privacy.c)
+target_link_libraries(translation_privacy log)

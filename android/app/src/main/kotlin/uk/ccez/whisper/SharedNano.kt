@@ -28,35 +28,17 @@ internal object SharedNano {
         if (fd.statSize != Weights.Nano.size ||
             (Os.fcntlInt(input, OsConstants.F_GETFL, 0) and OsConstants.O_ACCMODE) != OsConstants.O_RDONLY)
             return false
-        // Reopen the same inode by handle where permitted. On Android builds that
-        // restrict procfs reopening across apps, use an anonymous RAM file only
-        // during loading. The pinned model never gets a second on-disk path.
-        val direct = "/proc/self/fd/${fd.fd}"
-        val ram = if (runCatching { Os.open(direct, OsConstants.O_RDONLY, 0).also { Os.close(it) } }.isSuccess)
-            null else Os.memfd_create("nano", 0)
-        try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            val bytes = ByteArray(256 * 1024)
-            var total = 0L
-            while (total < Weights.Nano.size) {
-                val count = Os.pread(input, bytes, 0, bytes.size, total)
-                if (count <= 0) return false
-                digest.update(bytes, 0, count)
-                if (ram != null) {
-                    var offset = 0
-                    while (offset < count) {
-                        val n = Os.write(ram, bytes, offset, count - offset)
-                        if (n <= 0) return false
-                        offset += n
-                    }
-                }
-                total += count
-            }
-            if (total != Weights.Nano.size || digest.digest().hex() != Weights.Nano.hash) return false
-            if (ram == null) Cohere.open(context, direct)
-            else ParcelFileDescriptor.dup(ram).use { Cohere.open(context, "/proc/self/fd/${it.fd}") }
-        } finally {
-            if (ram != null) Os.close(ram)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val bytes = ByteArray(256 * 1024)
+        var total = 0L
+        while (total < Weights.Nano.size) {
+            val count = Os.pread(input, bytes, 0, bytes.size, total)
+            if (count <= 0) return false
+            digest.update(bytes, 0, count)
+            total += count
         }
+        if (total != Weights.Nano.size || digest.digest().hex() != Weights.Nano.hash) return false
+        // The native reader duplicates the checked descriptor, never reopens its path.
+        Cohere.open(context, "/proc/self/fd/${fd.fd}")
     } ?: false
 }
