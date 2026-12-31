@@ -6,8 +6,10 @@ activity-compose = "1.13.0"
 core-ktx = "1.19.1"
 coroutines = "1.11.0"
 junit = "4.13.2"
+mlkit-translate = "17.0.3"
 
 [libraries]
+mlkit-translate = { module = "com.google.mlkit:translate", version.ref = "mlkit-translate" }
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "core-ktx" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity-compose" }
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose-bom" }

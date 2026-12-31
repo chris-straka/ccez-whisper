@@ -3,9 +3,7 @@ package uk.ccez.whisper
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Binder
 import android.os.ParcelFileDescriptor
-import android.os.Process
 import org.json.JSONObject
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -15,21 +13,7 @@ import java.util.concurrent.TimeUnit
 class ModelsService : Service() {
     private fun <T> call(failure: T, model: String?, action: (Weights) -> T): T {
         val weights = Weights.find(model) ?: return failure
-        val uid = Binder.getCallingUid()
-        if (uid != Process.myUid()) {
-            val pkg = packageManager.getPackagesForUid(uid)?.singleOrNull() ?: return failure
-            if (!trusts(pkg)) return failure
-        }
-        val token = Binder.clearCallingIdentity()
-        return try {
-            action(weights)
-        } catch (_: Exception) {
-            failure
-        } catch (_: LinkageError) {
-            failure
-        } finally {
-            Binder.restoreCallingIdentity(token)
-        }
+        return signedCall(speechSigners, failure) { action(weights) }
     }
 
     private val binder = object : ISpeech.Stub() {

@@ -48,24 +48,11 @@ android {
         }
     }
 
-    signingConfigs {
-        // ccez-tube's key (on y8): the apps that may listen are named by key.
-        val keystore = rootProject.file("release.keystore")
-        if (keystore.exists()) {
-            create("release") {
-                storeFile = keystore
-                storePassword = System.getenv("CCEZ_WHISPER_KEY_PASSWORD")
-                keyAlias = "ccez-tube"
-                keyPassword = System.getenv("CCEZ_WHISPER_KEY_PASSWORD")
-            }
-        }
-    }
-
+    // The workspace builder verifies this unsigned APK before signing it on z.
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -84,5 +71,6 @@ dependencies {
     implementation(libs.compose.ui)
     implementation(libs.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.mlkit.translate)
     testImplementation(libs.junit)
 }

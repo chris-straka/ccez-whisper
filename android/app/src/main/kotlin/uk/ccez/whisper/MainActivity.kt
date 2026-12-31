@@ -65,6 +65,8 @@ class MainActivity : ComponentActivity() {
                         }, color = MaterialTheme.colorScheme.primary)
                         HorizontalDivider()
                         Download(full)
+                        HorizontalDivider()
+                        TranslationPanel()
                     }
                 }
             }

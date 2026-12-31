@@ -34,11 +34,11 @@ class SpeechTest {
 
     @Test fun signedAppAndPackageMustBothMatch() {
         val signer = speechSigners.getValue(KEYS)
-        assertTrue(trustedSpeechApp(KEYS, signer))
-        assertFalse(trustedSpeechApp("uk.ccez.tube", signer))
-        assertFalse(trustedSpeechApp("other", signer))
-        assertFalse(trustedSpeechApp(KEYS, null))
-        assertFalse(trustedSpeechApp("unknown", null))
+        assertTrue(trustedClient(KEYS, signer))
+        assertFalse(trustedClient("uk.ccez.tube", signer))
+        assertFalse(trustedClient("other", signer))
+        assertFalse(trustedClient(KEYS, null))
+        assertFalse(trustedClient("unknown", null))
     }
 
     @Test fun audioMustBeCompleteAndBounded() {

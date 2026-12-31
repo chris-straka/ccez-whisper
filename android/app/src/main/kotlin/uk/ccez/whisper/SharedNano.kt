@@ -1,19 +1,11 @@
 package uk.ccez.whisper
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import java.security.MessageDigest
-
-@Suppress("DEPRECATION")
-internal fun Context.trusts(pkg: String): Boolean = runCatching {
-    val info = packageManager.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
-    val cert = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return false
-    trustedSpeechApp(pkg, MessageDigest.getInstance("SHA-256").digest(cert.toByteArray()).hex())
-}.getOrDefault(false)
 
 private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 

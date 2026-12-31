@@ -34,13 +34,6 @@ internal enum class Weights(
     }
 }
 
-internal const val KEYS = "uk.ccez.keys"
-internal val speechSigners = mapOf(
-    KEYS to "449b9e3e085e083fdcf904e0f7ae84f9236665e888f0ca4a38dc2a5dbd372c3a",
-    "uk.ccez.tube" to "ab1fc83b71bc0740ca41d31f65e35675ee38ff9550b45e8c2ecd1b423e229d57",
-)
-internal fun trustedSpeechApp(pkg: String, sha: String?) = sha != null && speechSigners[pkg] == sha
-
 internal fun java.io.InputStream.pcm(limit: Int): ByteArray? {
     val result = java.io.ByteArrayOutputStream()
     val buf = ByteArray(16_384)

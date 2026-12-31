@@ -3,7 +3,7 @@
 Models runs on the phone under the existing `uk.ccez.whisper` package.
 Upgrading keeps the installed Whisper file, download state and public
 Binder API. The phone only runs the requested engine. A single queue serves
-both interfaces. Switching models frees the previous session and two minutes
+both speech interfaces. Switching models frees the previous session and two minutes
 of inactivity unloads the current one. No recordings leave the phone.
 
 | ID | Timings | Weight storage |
@@ -12,7 +12,7 @@ of inactivity unloads the current one. No recordings leave the phone.
 | `cohere-nano` | Aligned words | Read-only 528 MB file from Keys |
 | `cohere` | Aligned words | Optional Transcribe 2 Q8 file, 2.35 GB |
 
-Open Models to see availability. Downloads start only on a tap, use the
+Open Models to see availability. Speech downloads start only on a tap, use the
 Android download manager and require the expected length and SHA-256.
 Keys manages its own Nano download. Models checks the pinned Keys signer and
 verifies the descriptor from `v1.nano` before loading it. If Android prohibits
@@ -47,6 +47,31 @@ No second Nano download, exported filesystem path or API key is needed.
   support en, fr, de, it, es, pt, el, nl, pl, zh (Mandarin), ja, ko, vi
   and ar. Use Whisper for other languages. No engine switch is automatic.
 
+## Offline translation
+
+Models manages one ML Kit download per language for Keys, Launcher, Translate
+and Tube. English needs no download. Open **Offline translation** to add a
+language or confirm removal for all clients. Upgrades preserve older apps’
+private files. A language previously downloaded by a different package
+needs one download in Models. No migration reads another app’s private data.
+
+Bind explicitly to `uk.ccez.whisper/.TranslationService` with action
+`uk.ccez.whisper.TRANSLATE`. Copy [ITranslation.aidl](android/app/src/main/aidl/uk/ccez/whisper/ITranslation.aidl).
+Check the service package and its pinned certificate before sending text.
+The service checks the client package and certificate on every transaction.
+
+* Call `state(language)` off the main thread for each language. It returns
+  0 for ready, 1 for missing or failed, 2 for downloading or −1 for denied
+  or unsupported. Use language tags such as `en`, `fr-CA` and `pt-BR`.
+* Call `request(language, wifiOnly)` to start a missing download. It returns
+  the current state without waiting for the network. Concurrent requests
+  share the first download and its network policy. Poll `state` while bound.
+* Call `translate(text, from, to)` off the main thread. It runs locally and
+  never requests a download. Failure, missing models or input or output over
+  65,536 UTF-16 units return null. Models keeps one active translator,
+  serializes calls, and closes it after two idle minutes. It does not log,
+  store or transmit the text.
+
 ## Build
 
 The existing Kotlin service and whisper.cpp JNI bridge share the app with
@@ -60,6 +85,12 @@ sha256sum or shasum on the worker. The build verifies the 1.24 MB
 against its pinned SHA-256 before packaging the asset.
 The Gradle preBuild task invokes the native build. Run unit tests and
 assemble the debug APK through the workspace Android build tool.
+
+Run `bun ~/SWE/ccez-tube/scripts/build-android.ts check` from this checkout
+on z. After pushing main, `scripts/release.sh` uses that builder to test,
+build remotely and sign on z. Only the private Android release repository
+gets the APK and SHA-256 checksum. Install the verified release over the
+current package to retain its downloads.
 
 ## Earlier Whisper measurements
 
