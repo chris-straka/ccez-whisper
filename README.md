@@ -67,6 +67,9 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
   language, must fit between sentences or at either end. It needs at
   least three distinct words or five Chinese or Japanese characters.
   Short replies heard on the first pass stay intact.
+  A single timestamp can cover a whole Chinese or Japanese sentence.
+  If a reread overlaps it and starts with the same ending, Models skips
+  that phrase and checks the remaining speech on its own.
 * Both [Cohere speech models](https://docs.cohere.com/v2/docs/transcribe)
   support en, fr, de, it, es, pt, el, nl, pl, zh (Mandarin), ja, ko, vi
   and ar. Use Whisper for other languages. No engine switch is automatic.

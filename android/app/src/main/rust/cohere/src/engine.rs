@@ -225,7 +225,7 @@ fn complete(
         .words
         .iter()
         .map(|w| {
-            // No word takes this long. It was stretched over a lost sentence.
+            // Probe the tail of a long timestamp for a missing sentence.
             let end = if w.t1_ms - w.t0_ms >= 1800 {
                 w.t0_ms + 700
             } else {
@@ -240,16 +240,53 @@ fn complete(
     };
     for (next, gap) in unheard(&speech, &times, audio.len()).into_iter().rev() {
         let place = at.get(next).copied().unwrap_or(part.text.len());
-        let missing = &audio[gap];
+        let missing = &audio[gap.clone()];
         if !between(&part.text, place) || !has_detail(missing) {
             continue;
         }
         let (found, whole) = complete(session, detector, missing, &anywhere, depth - 1)?;
-        if whole && sentence(&found.text) {
-            part.text = insert(&part.text, place, &found.text);
+        if !whole {
+            continue;
+        }
+        let recovered = if next == 0 {
+            &found.text
+        } else {
+            let previous = &part.words[next - 1];
+            let end = samples(previous.t1_ms, audio.len());
+            after_overlap(&previous.text, end.saturating_sub(gap.start), &found)
+        };
+        if sentence(recovered) {
+            part.text = insert(&part.text, place, recovered);
         }
     }
     Ok((part, whole))
+}
+
+const STOPS: [char; 8] = ['.', '?', '!', '…', '。', '？', '！', '؟'];
+
+/// A single timestamp can cover a whole unspaced sentence. Probing its
+/// tail can repeat the ending before picking up genuinely missing speech.
+fn after_overlap<'a>(previous: &str, overlap: usize, found: &'a Transcript) -> &'a str {
+    let text = &found.text;
+    if overlap == 0 || !previous.chars().any(unspaced) {
+        return text;
+    }
+    // A repetition that starts beyond the original timestamp is deliberate.
+    if let Some(first) = found.words.first()
+        && samples(first.t0_ms, overlap) == overlap
+    {
+        return text;
+    }
+    // Only trim a complete phrase at the start of the reread. Never remove
+    // a later repetition or a few letters from the middle of a sentence.
+    let first = text.split_inclusive(STOPS).next().unwrap_or_default();
+    let tail = first.trim_matches(|c: char| !c.is_alphanumeric());
+    let signs = tail.chars().filter(|&c| unspaced(c) && c.is_alphanumeric());
+    if signs.count() >= 3 && previous.split(STOPS).any(|s| s.trim_end().ends_with(tail)) {
+        text[first.len()..].trim_start()
+    } else {
+        text
+    }
 }
 
 /// A low rumble or muffled voice can score as speech for a whole second.
@@ -312,7 +349,7 @@ fn between(text: &str, at: usize) -> bool {
         return true;
     }
     for c in before.chars().rev() {
-        if matches!(c, '.' | '?' | '!' | '…' | '。' | '？' | '！' | '؟') {
+        if STOPS.contains(&c) {
             return true;
         }
         if c.is_alphanumeric() {
@@ -612,6 +649,45 @@ mod tests {
     }
 
     #[test]
+    fn an_overlapping_ending_leaves_new_speech_intact() {
+        let previous = "我找不到我的眼镜了。";
+        let found = Transcript {
+            text: "我的眼镜了。 Il nous faut encore deux chaises.".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            after_overlap(previous, RATE, &found),
+            "Il nous faut encore deux chaises."
+        );
+        assert_eq!(after_overlap(previous, 0, &found), found.text);
+        assert_eq!(
+            after_overlap("我找不到我的眼镜了怎么办？", RATE, &found),
+            found.text
+        );
+        assert_eq!(
+            after_overlap("I lost my glasses.", RATE, &found),
+            found.text
+        );
+    }
+
+    #[test]
+    fn a_separate_repetition_survives() {
+        let previous = "明日は海に行きます。";
+        let mut found = Transcript {
+            text: previous.repeat(2),
+            words: vec![Word {
+                t0_ms: 200,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(after_overlap(previous, RATE / 5, &found), found.text);
+        assert_eq!(after_overlap(previous, RATE, &found), previous);
+        found.text = "行きますか？".to_owned();
+        assert_eq!(after_overlap(previous, RATE, &found), found.text);
+    }
+
+    #[test]
     fn a_low_tone_and_one_click_cannot_justify_new_words() {
         let mut low = hum(RATE, &[]);
         low[RATE / 2] = 0.5;
@@ -882,6 +958,22 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires COHERE_GGUF, SILERO_GGUF and macOS speech"]
+    fn mixed_dictation_does_not_repeat_the_japanese_ending() {
+        let mut engine = engine();
+        let audio = [
+            say("We ran out of coffee again.", -9.0),
+            noise(1, -70.0)[..RATE / 4].to_vec(),
+            say_as("Kyoko (Enhanced)", "姉が来月引っ越します。", -9.0),
+        ]
+        .concat();
+        let text = engine.recognize(&audio, "en", false).unwrap().text;
+        assert!(text.starts_with("We ran out of coffee again"));
+        assert!(text.contains("姉が来月"));
+        assert_eq!(text.matches("引っ越します").count(), 1);
     }
 
     #[test]
