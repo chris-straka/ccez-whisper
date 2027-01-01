@@ -53,12 +53,45 @@ impl Detector {
         Some(regions(&spans, audio.len()))
     }
 
-    /// Where somebody speaks, to the millisecond, without context.
-    pub fn speech(&mut self, audio: &[f32]) -> Option<Vec<Range<usize>>> {
-        self.spans(audio, level(audio))
+    /// Count only confident frames towards a missing sentence. Bridging short
+    /// pauses here can turn a few peaks in a mumble into a long speech span.
+    pub fn clear_speech(&mut self, audio: &[f32]) -> Option<Vec<Range<usize>>> {
+        const CLEAR: f64 = 0.99;
+        self.detect(
+            audio,
+            level(audio),
+            &VadOptions {
+                threshold: CLEAR,
+                neg_threshold: CLEAR,
+                min_speech_ms: 0,
+                min_silence_ms: 0,
+                speech_pad_ms: 0,
+                ..Default::default()
+            },
+        )
     }
 
     fn spans(&mut self, audio: &[f32], peak: f32) -> Option<Vec<Range<usize>>> {
+        // Keep short acknowledgments as well as soft speech on the first pass.
+        self.detect(
+            audio,
+            peak,
+            &VadOptions {
+                threshold: 0.30,
+                min_speech_ms: 64,
+                min_silence_ms: 200,
+                speech_pad_ms: 0,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn detect(
+        &mut self,
+        audio: &[f32],
+        peak: f32,
+        options: &VadOptions,
+    ) -> Option<Vec<Range<usize>>> {
         // Fast path for zeroes and isolated quantization ticks. No broad
         // volume cutoff: a soft spoken answer can still be legitimate.
         if peak <= 1.0 / 32768.0 {
@@ -71,20 +104,7 @@ impl Detector {
         } else {
             Cow::Borrowed(audio)
         };
-        let result = self
-            .0
-            .run(
-                &input,
-                &VadOptions {
-                    // Keep short acknowledgments as well as soft speech.
-                    threshold: 0.30,
-                    min_speech_ms: 64,
-                    min_silence_ms: 200,
-                    speech_pad_ms: 0,
-                    ..Default::default()
-                },
-            )
-            .ok()?;
+        let result = self.0.run(&input, options).ok()?;
         let mut spans = Vec::new();
         for s in result.segments {
             let start = usize::try_from(s.start_sample).ok()?;

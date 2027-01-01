@@ -190,9 +190,8 @@ fn run(
     }
 }
 
-// Where two languages share a breath the decoder can leave a whole sentence
-// out. Words always cover speech to within 400 ms, and a lost sentence leaves
-// more than 690 (250 synthetic clips, seven voices, 2027-01-01).
+// A switch of language can leave a sentence out. Count speech in the gap,
+// not the pauses around it or the decoder's ordinary slack between words.
 const UNHEARD: usize = RATE * 55 / 100;
 const ONE_PASS: usize = 30 * RATE;
 
@@ -215,13 +214,13 @@ fn complete(
         Err(_) => return run(session, audio, options),
         Ok(heard) => heard,
     };
-    let speech = detector.speech(audio).ok_or(Failure::Engine)?;
     if !whole || part.words.is_empty() {
         return Ok((part, whole));
     }
     let Some(at) = places(&part.text, &part.words) else {
         return Ok((part, whole));
     };
+    let speech = detector.clear_speech(audio).ok_or(Failure::Engine)?;
     let times: Vec<_> = part
         .words
         .iter()
@@ -240,13 +239,87 @@ fn complete(
         ..options.clone()
     };
     for (next, gap) in unheard(&speech, &times, audio.len()).into_iter().rev() {
-        let (found, whole) = complete(session, detector, &audio[gap], &anywhere, depth - 1)?;
-        if whole {
-            let place = at.get(next).copied().unwrap_or(part.text.len());
+        let place = at.get(next).copied().unwrap_or(part.text.len());
+        let missing = &audio[gap];
+        if !between(&part.text, place) || !has_detail(missing) {
+            continue;
+        }
+        let (found, whole) = complete(session, detector, missing, &anywhere, depth - 1)?;
+        if whole && sentence(&found.text) {
             part.text = insert(&part.text, place, &found.text);
         }
     }
     Ok((part, whole))
+}
+
+/// A low rumble or muffled voice can score as speech for a whole second.
+/// Before adding words, require 100 ms with some higher frequencies. The
+/// second difference attenuates low tones (gain 1/8 near 900 Hz at 16 kHz).
+/// Ignore quiet frames so that hiss in a pause cannot qualify the gap.
+fn has_detail(audio: &[f32]) -> bool {
+    const FRAME: usize = RATE / 50;
+    let peak = audio.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    let floor = FRAME as f32 * (peak * 0.03).powi(2);
+    audio
+        .as_chunks::<FRAME>()
+        .0
+        .iter()
+        .filter(|frame| {
+            let energy: f32 = frame.iter().map(|v| v * v).sum();
+            if energy <= floor {
+                return false;
+            }
+            let high: f32 = frame
+                .windows(3)
+                .map(|v| (v[0] - 2.0 * v[1] + v[2]).powi(2))
+                .sum();
+            high * 64.0 > energy
+        })
+        .nth(4)
+        .is_some()
+}
+
+/// Only for rereads. Hums, laughs and breaths often decode as one or two
+/// words, sometimes repeated. Chinese and Japanese need no spaces.
+fn sentence(text: &str) -> bool {
+    let mut words: Vec<String> = vec![];
+    let mut signs = 0;
+    for word in text.split_whitespace() {
+        signs += word
+            .chars()
+            .filter(|&c| unspaced(c) && c.is_alphanumeric())
+            .count();
+        let word: String = word
+            .chars()
+            .filter(|&c| c.is_alphanumeric() && !unspaced(c))
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !word.is_empty() && !words.contains(&word) {
+            words.push(word);
+        }
+        if words.len() >= 3 || signs >= 5 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Allow a missing sentence at either edge or after a sentence ending,
+/// including one inside closing quotes.
+fn between(text: &str, at: usize) -> bool {
+    let (before, after) = text.split_at(at);
+    if before.trim().is_empty() || after.trim().is_empty() {
+        return true;
+    }
+    for c in before.chars().rev() {
+        if matches!(c, '.' | '?' | '!' | '…' | '。' | '？' | '！' | '؟') {
+            return true;
+        }
+        if c.is_alphanumeric() {
+            return false;
+        }
+    }
+    false
 }
 
 fn samples(ms: i64, len: usize) -> usize {
@@ -536,6 +609,67 @@ mod tests {
             }
             assert_eq!(result.text, text);
         }
+    }
+
+    #[test]
+    fn a_low_tone_and_one_click_cannot_justify_new_words() {
+        let mut low = hum(RATE, &[]);
+        low[RATE / 2] = 0.5;
+        low.extend(noise(1, -60.0));
+        assert!(!has_detail(&low));
+        for gain in [0.1, 0.001] {
+            let high: Vec<_> = (0..RATE / 10)
+                .map(|i| gain * (i as f32 * 0.6).sin())
+                .collect();
+            assert!(!has_detail(&high[1..]));
+            assert!(has_detail(&high));
+        }
+    }
+
+    #[test]
+    fn a_reread_needs_three_distinct_words_or_five_unspaced_characters() {
+        for noise in [
+            "",
+            "…",
+            "Yeah.",
+            "Thank you.",
+            "Hmm, hmm! HMM.",
+            "Oui oui non.",
+            "うん。",
+            "「好、好、好、好！」",
+        ] {
+            assert!(!sentence(noise));
+        }
+        assert!(sentence("Ça va bien."));
+        assert!(sentence("Non, non, pas maintenant !"));
+        assert!(sentence("你吃饭了吗？"));
+        assert!(sentence("「また明日ね！」"));
+    }
+
+    #[test]
+    fn rereads_belong_at_the_edges_or_between_sentences() {
+        let text = "  Vite, viens ici ! » ¿Vamos ya?  ";
+        let heard = transcript(text, &["Vite", "viens", "ici", "Vamos", "ya"]);
+        let at = places(text, &heard.words).unwrap();
+        assert!(between(text, at[0]));
+        assert!(!between(text, at[1]));
+        assert!(!between(text, at[2]));
+        assert!(between(text, at[3]));
+        assert!(!between(text, at[4]));
+        assert!(between("sans point", 0));
+        assert!(between("sans point  ", "sans point".len()));
+        assert!(between("sans point", "sans point".len()));
+        assert!(between("「今日。」明日も。", "「今日。」".len()));
+        assert!(!between("今日、明日。", "今日、".len()));
+    }
+
+    #[test]
+    fn only_speech_counts_towards_the_reread_threshold() {
+        let words = [0..RATE, 3 * RATE..4 * RATE];
+        let mut speech = [RATE..RATE + UNHEARD / 2, 2 * RATE..2 * RATE + UNHEARD / 2];
+        assert_eq!(unheard(&speech, &words, 4 * RATE), [(1, RATE..3 * RATE)]);
+        speech[1].end -= 1;
+        assert!(unheard(&speech, &words, 4 * RATE).is_empty());
     }
 
     #[test]
