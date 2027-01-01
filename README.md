@@ -37,8 +37,9 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
 
 * Existing clients can bind `uk.ccez.whisper/.WhisperService` with
   `uk.ccez.whisper.HEAR`. Any app may use `IWhisper.state` and
-  `IWhisper.hear` with 16 kHz mono signed PCM16 LE or a WAV. The reply
-  remains `{"lang":"fr","segments":[{"t0":0,"t1":300,"text":"…"}]}`.
+  `IWhisper.hear` with 16 kHz mono signed PCM16 LE or a WAV, up to 45
+  minutes. The reply remains
+  `{"lang":"fr","segments":[{"t0":0,"t1":300,"text":"…"}]}`.
 * Signed Keys and Tube can bind `uk.ccez.whisper/.ModelsService` with
   `uk.ccez.whisper.SPEECH`. Copy [ISpeech.aidl](android/app/src/main/aidl/uk/ccez/whisper/ISpeech.aidl)
   unchanged. Check the service package and signer before sending audio.
@@ -46,7 +47,9 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
   `hear(sound, lang, model, timed)` off the main thread. Supply a readable
   descriptor with raw 16 kHz PCM16 LE, close the writer at the end and
   bound each timed call to 35 seconds. An empty language requests detection.
-  A failed call returns null. Clients choose fallback explicitly.
+  A failed call returns null, and the log says why with the clip's length,
+  never its words. Clients choose fallback explicitly. Send through
+  `createReliablePipe` and `closeWithError` so a clip cut short fails too.
 * Timed replies include `lang`, `model`, `alignment` (`word` or `dtw`) and
   `segments` with `t0`, `t1` in milliseconds and `text`. Cohere also returns
   the complete `text`. Use that field for characters without a reliable
@@ -55,8 +58,10 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
 * For both Cohere variants, the bundled Silero VAD checks for speech
   locally. Silent input succeeds with an empty string for dictation or
   empty `text` and `segments` for timing. Long pauses keep their original
-  position on the recording. Detection may amplify quiet audio in memory.
-  Recognition always receives original samples.
+  position on the recording. Detection may amplify quiet audio in memory,
+  each long pause at its own level, so quiet speech beside loud speech stays.
+  Recognition always receives original samples. Where it loops to its length
+  limit, that stretch is heard again in shorter parts, or the call fails.
 * Both [Cohere speech models](https://docs.cohere.com/v2/docs/transcribe)
   support en, fr, de, it, es, pt, el, nl, pl, zh (Mandarin), ja, ko, vi
   and ar. Use Whisper for other languages. No engine switch is automatic.

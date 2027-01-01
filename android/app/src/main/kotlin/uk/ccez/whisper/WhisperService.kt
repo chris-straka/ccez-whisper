@@ -3,6 +3,7 @@ package uk.ccez.whisper
 import android.app.Service
 import android.content.Intent
 import android.os.ParcelFileDescriptor
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -12,14 +13,23 @@ class WhisperService : Service() {
         override fun state(): Int = Speech.state(applicationContext, Weights.Whisper)
 
         override fun hear(sound: ParcelFileDescriptor, lang: String?): String? {
-            val bytes = ParcelFileDescriptor.AutoCloseInputStream(sound).use { it.readBytes() }
+            val bytes = try {
+                ParcelFileDescriptor.AutoCloseInputStream(sound).use { it.bytes(LIMIT) }
+            } catch (_: IOException) {
+                return failed("broken pipe")
+            } ?: return failed("bad size")
             val audio = samples(bytes)
-            if (audio.isEmpty()) return null
+            if (audio.isEmpty()) return failed("bad size", bytes.size)
             return Speech.legacy(applicationContext, audio, lang.orEmpty())
         }
     }
 
     override fun onBind(intent: Intent) = binder
+
+    private companion object {
+        // 45 minutes and room for a WAV header. More never fitted the app's memory.
+        const val LIMIT = 45 * 60 * 32_000 + 65_536
+    }
 }
 
 /** 16-bit little-endian samples (a WAV's data chunk, or raw) as floats. */

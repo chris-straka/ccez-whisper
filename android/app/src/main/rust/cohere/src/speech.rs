@@ -33,6 +33,27 @@ impl Detector {
             return None;
         }
         let peak = audio.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+        let mut spans = self.spans(audio, peak)?;
+        // Loud speech sets the gain for the whole clip and hides quiet speech
+        // after a pause. Listen to each gap again at its own level before
+        // leaving it out.
+        let mut gaps = gaps(&regions(&spans, audio.len()), audio.len());
+        while let Some(gap) = gaps.pop() {
+            let part = &audio[gap.clone()];
+            let found = self.spans(part, level(part))?;
+            if found.is_empty() {
+                continue;
+            }
+            let shift = |r: Range<usize>| gap.start + r.start..gap.start + r.end;
+            let rest = self::gaps(&regions(&found, part.len()), part.len());
+            gaps.extend(rest.into_iter().map(shift));
+            spans.extend(found.into_iter().map(shift));
+        }
+        spans.sort_by_key(|s| s.start);
+        Some(regions(&spans, audio.len()))
+    }
+
+    fn spans(&mut self, audio: &[f32], peak: f32) -> Option<Vec<Range<usize>>> {
         // Fast path for zeroes and isolated quantization ticks. No broad
         // volume cutoff: a soft spoken answer can still be legitimate.
         if peak <= 1.0 / 32768.0 {
@@ -40,7 +61,8 @@ impl Detector {
         }
         let gain = (0.08 / peak).min(32.0);
         let input: Cow<'_, [f32]> = if gain > 1.0 {
-            Cow::Owned(audio.iter().map(|v| v * gain).collect())
+            // Only a tap left out of the level can pass full scale here.
+            Cow::Owned(audio.iter().map(|v| (v * gain).clamp(-1.0, 1.0)).collect())
         } else {
             Cow::Borrowed(audio)
         };
@@ -67,13 +89,38 @@ impl Detector {
             }
             spans.push(start..end);
         }
-        Some(regions(spans, audio.len()))
+        Some(spans)
     }
+}
+
+// The third loudest tenth of a second, so a tap on the phone does not set the
+// level of the quiet words beside it.
+fn level(audio: &[f32]) -> f32 {
+    let mut top = [0.0f32; 3];
+    for block in audio.chunks(RATE / 10) {
+        let peak = block.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+        if peak > top[2] {
+            top[2] = peak;
+            top.sort_by(|a, b| b.total_cmp(a));
+        }
+    }
+    top[2]
+}
+
+// What the regions leave out, before, between and after them.
+fn gaps(regions: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
+    let starts = std::iter::once(0).chain(regions.iter().map(|r| r.end));
+    let ends = regions.iter().map(|r| r.start).chain([len]);
+    starts
+        .zip(ends)
+        .map(|(a, b)| a..b)
+        .filter(|g| !g.is_empty())
+        .collect()
 }
 
 // Keep natural pauses and context. Never concatenate disjoint PCM: every
 // retained region carries its exact position on the source timeline.
-fn regions(spans: Vec<Range<usize>>, len: usize) -> Vec<Range<usize>> {
+fn regions(spans: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
     let mut output: Vec<Range<usize>> = Vec::new();
     for span in spans {
         if let Some(last) = output.last_mut()
@@ -82,7 +129,7 @@ fn regions(spans: Vec<Range<usize>>, len: usize) -> Vec<Range<usize>> {
             last.end = last.end.max(span.end);
             continue;
         }
-        output.push(span);
+        output.push(span.clone());
     }
     for r in &mut output {
         r.start = if r.start < LONG_PAUSE {
@@ -105,13 +152,10 @@ mod tests {
 
     #[test]
     fn keep_context_including_short_pauses() {
-        assert!(regions(vec![], 100).is_empty());
+        assert!(regions(&[], 100).is_empty());
+        assert_eq!(regions(&[2000..6000, 19000..22000], 32000), vec![0..32000]);
         assert_eq!(
-            regions(vec![2000..6000, 19000..22000], 32000),
-            vec![0..32000]
-        );
-        assert_eq!(
-            regions(vec![64000..80000, 160000..176000], 240000),
+            regions(&[64000..80000, 160000..176000], 240000),
             vec![52000..92000, 148000..188000]
         );
     }
@@ -120,11 +164,11 @@ mod tests {
     fn keep_margins_at_long_pause_boundary() {
         let len = 9 * RATE;
         assert_eq!(
-            regions(vec![0..RATE, RATE + LONG_PAUSE..len], len),
+            regions(&[0..RATE, RATE + LONG_PAUSE..len], len),
             vec![0..RATE + MARGIN, RATE + LONG_PAUSE - MARGIN..len]
         );
         assert_eq!(
-            regions(vec![0..RATE, RATE + LONG_PAUSE - 1..len], len),
+            regions(&[0..RATE, RATE + LONG_PAUSE - 1..len], len),
             vec![0..len]
         );
     }

@@ -28,8 +28,12 @@ internal object Cohere {
         }
     }
 
-    /** Mono PCM16 LE at 16 kHz. UTF-8 word JSON or plain dictation, null on failure. */
-    external fun decode(pcm: ByteArray, lang: String, timed: Boolean): ByteArray?
+    /**
+     * Mono PCM16 LE at 16 kHz. UTF-8 word JSON or plain dictation. Throws
+     * IllegalArgumentException for a clip it can't do, IllegalStateException
+     * when the engine itself broke.
+     */
+    external fun decode(pcm: ByteArray, lang: String, timed: Boolean): ByteArray
 
     external fun close()
 }

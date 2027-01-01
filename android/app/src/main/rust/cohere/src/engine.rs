@@ -1,12 +1,35 @@
 use serde_json::{Value, json};
-use std::{path::Path, sync::Once};
+use std::{ops::Range, path::Path, sync::Once};
 use transcribe_cpp::{
-    Backend, Model, ModelOptions, RunOptions, Session, SessionOptions, TimestampKind, Transcript,
-    TranscriptStyle, Word,
+    Backend, Error, Model, ModelOptions, RunOptions, Session, SessionOptions, TimestampKind,
+    Transcript, TranscriptStyle, Word,
 };
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::speech::{Detector, RATE};
+
+/// Why a clip has no transcript. Fixed words, safe to log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure {
+    Size,
+    Language,
+    Truncated,
+    Timing,
+    Engine,
+}
+
+impl Failure {
+    #[cfg(feature = "android-jni")]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Size => "bad size",
+            Self::Language => "unsupported language",
+            Self::Truncated => "truncated",
+            Self::Timing => "no word times",
+            Self::Engine => "engine error",
+        }
+    }
+}
 
 pub fn valid_size(bytes: usize, timed: bool) -> bool {
     let seconds = if timed { 35 } else { 600 };
@@ -66,8 +89,17 @@ impl Recognizer {
     }
 
     pub fn decode(&mut self, pcm: &[u8], lang: &str, timed: bool) -> Option<Vec<u8>> {
+        self.try_decode(pcm, lang, timed).ok()
+    }
+
+    pub(crate) fn try_decode(
+        &mut self,
+        pcm: &[u8],
+        lang: &str,
+        timed: bool,
+    ) -> Result<Vec<u8>, Failure> {
         if !valid_size(pcm.len(), timed) {
-            return None;
+            return Err(Failure::Size);
         }
         let samples: Vec<f32> = pcm
             .as_chunks::<2>()
@@ -76,25 +108,34 @@ impl Recognizer {
             .map(|&pair| f32::from(i16::from_le_bytes(pair)) / 32768.0)
             .collect();
         if timed {
-            serde_json::to_vec(&self.timed(&samples, lang)?).ok()
+            serde_json::to_vec(&self.try_timed(&samples, lang)?).map_err(|_| Failure::Engine)
         } else {
-            Some(self.recognize(&samples, lang, false)?.text.into_bytes())
+            Ok(self.recognize(&samples, lang, false)?.text.into_bytes())
         }
     }
 
     pub fn timed(&mut self, samples: &[f32], lang: &str) -> Option<Value> {
-        let hint = if lang.is_empty() { "auto" } else { lang };
-        words(self.recognize(samples, hint, true)?, hint, samples.len())
+        self.try_timed(samples, lang).ok()
     }
 
-    fn recognize(&mut self, samples: &[f32], lang: &str, timed: bool) -> Option<Transcript> {
-        if !valid_size(samples.len().checked_mul(2)?, timed) {
-            return None;
+    fn try_timed(&mut self, samples: &[f32], lang: &str) -> Result<Value, Failure> {
+        let hint = if lang.is_empty() { "auto" } else { lang };
+        words(self.recognize(samples, hint, true)?, hint, samples.len()).ok_or(Failure::Timing)
+    }
+
+    fn recognize(
+        &mut self,
+        samples: &[f32],
+        lang: &str,
+        timed: bool,
+    ) -> Result<Transcript, Failure> {
+        if !valid_size(samples.len().saturating_mul(2), timed) {
+            return Err(Failure::Size);
         }
         let language = match lang {
             "" | "auto" => None,
             code if self.languages.iter().any(|s| s == code) => Some(code.to_owned()),
-            _ => return None,
+            _ => return Err(Failure::Language),
         };
         let mut options = RunOptions {
             language,
@@ -107,28 +148,101 @@ impl Recognizer {
             transcript_style: TranscriptStyle::Verbatim,
             ..Default::default()
         };
+        let Self {
+            session, detector, ..
+        } = self;
+        let regions = detector.regions(samples).ok_or(Failure::Engine)?;
         let mut result = Transcript::default();
-        for range in self.detector.regions(samples)? {
-            let part = self.session.run(&samples[range.clone()], &options).ok()?;
-            if self.session.was_truncated() {
-                return None;
+        in_parts(samples, regions.into_iter(), |range, retry| {
+            let audio = &samples[range.clone()];
+            // A cut can leave a pause alone, where the model invents words.
+            if retry && detector.regions(audio).ok_or(Failure::Engine)?.is_empty() {
+                return Ok(());
             }
+            let (part, whole) = match session.run(audio, &options) {
+                Ok(part) => (part, !session.was_truncated()),
+                Err(
+                    Error::OutputTruncated { partial, .. }
+                    | Error::OutputRepetition { partial, .. },
+                ) => (partial.map(|p| *p).unwrap_or_default(), false),
+                Err(_) => return Err(Failure::Engine),
+            };
             if options.language.is_none() && !part.text.trim().is_empty() {
                 options.language = part.language.clone().filter(|s| !s.is_empty());
             }
-            append(&mut result, part, range, timed)?;
-        }
-        Some(result)
+            if !whole {
+                return Err(Failure::Truncated);
+            }
+            append(&mut result, part, range, timed).ok_or(Failure::Timing)
+        })?;
+        Ok(result)
     }
+}
+
+// The decoder can repeat itself to its length limit ("no" forty times), which
+// leaves the rest of the region unheard. Shorter parts give it less to loop on.
+// Every loop runs to the limit, so their number per clip bounds the time.
+const LOOPS: usize = 8;
+const SHORTEST: usize = 3 * RATE;
+
+/// Hear each region whole, or else in parts. One unheard part fails the clip.
+fn in_parts(
+    audio: &[f32],
+    regions: impl DoubleEndedIterator<Item = Range<usize>>,
+    mut hear: impl FnMut(Range<usize>, bool) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut loops = 0;
+    let mut todo: Vec<_> = regions.rev().map(|r| (r, false)).collect();
+    while let Some((range, retry)) = todo.pop() {
+        match hear(range.clone(), retry) {
+            Err(Failure::Truncated) if loops < LOOPS && range.len() >= SHORTEST => {
+                loops += 1;
+                todo.extend(cut(audio, range).into_iter().rev().map(|r| (r, true)));
+            }
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+// Two parts, or as many as bring a long region down to single passes at once:
+// halving ten minutes step by step would decode all of it again each time.
+fn cut(audio: &[f32], range: Range<usize>) -> Vec<Range<usize>> {
+    let count = range.len().div_ceil(18 * RATE).max(2);
+    let size = range.len() / count;
+    let mut start = range.start;
+    let mut parts = Vec::with_capacity(count);
+    for k in 1..count {
+        let end = quietest(audio, range.start + k * size, size / 3);
+        parts.push(start..end);
+        start = end;
+    }
+    parts.push(start..range.end);
+    parts
+}
+
+/// The middle of the quietest tenth of a second within `reach` of `near`.
+fn quietest(audio: &[f32], near: usize, reach: usize) -> usize {
+    const HALF: usize = RATE / 20;
+    const STEP: usize = RATE / 100;
+    let energy = |at: usize| -> f32 { audio[at - HALF..at + HALF].iter().map(|v| v * v).sum() };
+    let steps = reach.saturating_sub(HALF) / STEP;
+    // From the middle outwards: equal silence cuts nearest to it.
+    (0..=steps)
+        .flat_map(|k| [near - k * STEP, near + k * STEP])
+        .map(|at| (at, energy(at)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(near, |(at, _)| at)
 }
 
 fn append(
     result: &mut Transcript,
     mut part: Transcript,
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
     timed: bool,
 ) -> Option<()> {
-    if part.text.trim().is_empty() {
+    let text = part.text.trim();
+    if text.is_empty() {
         return Some(());
     }
     if timed {
@@ -152,11 +266,20 @@ fn append(
     if result.language.is_none() {
         result.language = part.language;
     }
-    if !result.text.is_empty() {
+    let beside = [result.text.chars().last(), text.chars().next()];
+    if beside[0].is_some() && !beside.into_iter().flatten().any(unspaced) {
         result.text.push(' ');
     }
-    result.text.push_str(part.text.trim());
+    result.text.push_str(text);
     Some(())
+}
+
+// Chinese and Japanese, with their punctuation and wide forms, take no spaces.
+// The characters tell, whether the language was given, detected or unknown.
+fn unspaced(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff01}'..='\u{ff9f}'
+        | '\u{20000}'..='\u{3ffff}')
 }
 
 // The aligner skips standalone punctuation (often Japanese 、 and 。), but
@@ -221,6 +344,7 @@ fn words(mut result: Transcript, hint: &str, samples: usize) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::iter::once;
 
     fn transcript(text: &str, tokens: &[&str]) -> Transcript {
         let words = tokens
@@ -264,11 +388,105 @@ mod tests {
     }
 
     #[test]
+    fn chinese_and_japanese_regions_join_without_a_space() {
+        for (lang, parts, text) in [
+            (Some("ja"), ["今日は。", "明日も。"], "今日は。明日も。"),
+            (Some("zh"), ["你好", "Anna来了"], "你好Anna来了"),
+            (None, ["テスト", "です"], "テストです"),
+            (Some("ja"), ["はい?", "カメラ"], "はい?カメラ"),
+            (Some("ko"), ["안녕하세요.", "네."], "안녕하세요. 네."),
+            (Some("en"), ["Yes.", "No."], "Yes. No."),
+        ] {
+            let mut result = Transcript::default();
+            for (i, part) in parts.into_iter().enumerate() {
+                let mut part = transcript(part, &[]);
+                part.language = lang.map(str::to_owned);
+                append(&mut result, part, i * RATE..(i + 1) * RATE, false).unwrap();
+            }
+            assert_eq!(result.text, text);
+        }
+    }
+
+    // Hum with a silent tenth of a second around each of `pauses`.
+    fn hum(len: usize, pauses: &[usize]) -> Vec<f32> {
+        let mut audio: Vec<f32> = (0..len).map(|i| (i as f32 * 0.1).sin() * 0.1).collect();
+        for &at in pauses {
+            audio[at - RATE / 20..at + RATE / 20].fill(0.0);
+        }
+        audio
+    }
+
+    #[test]
+    fn a_looping_region_is_heard_in_order_in_parts() {
+        let audio = hum(20 * RATE, &[5 * RATE, 9 * RATE, 15 * RATE]);
+        let mut heard = vec![];
+        in_parts(
+            &audio,
+            [0..18 * RATE, 19 * RATE..20 * RATE].into_iter(),
+            |r, retry| {
+                assert_eq!(retry, r.len() < 18 * RATE && r.start < 18 * RATE);
+                if r.len() > 6 * RATE {
+                    return Err(Failure::Truncated);
+                }
+                heard.push(r);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            heard,
+            [
+                0..5 * RATE,
+                5 * RATE..9 * RATE,
+                9 * RATE..heard[2].end,
+                heard[2].end..18 * RATE,
+                19 * RATE..20 * RATE
+            ]
+        );
+    }
+
+    #[test]
+    fn endless_loops_fail_in_bounded_time() {
+        for seconds in [2, 30, 600] {
+            let audio = hum(seconds * RATE, &[]);
+            let mut runs = 0;
+            let result = in_parts(&audio, once(0..audio.len()), |_, _| {
+                runs += 1;
+                Err(Failure::Truncated)
+            });
+            assert_eq!(result, Err(Failure::Truncated));
+            assert!(runs <= LOOPS + 1);
+        }
+        // Other failures are not retried.
+        let mut runs = 0;
+        let result = in_parts(&hum(10 * RATE, &[]), once(0..10 * RATE), |_, _| {
+            runs += 1;
+            Err(Failure::Engine)
+        });
+        assert_eq!((result, runs), (Err(Failure::Engine), 1));
+    }
+
+    #[test]
+    fn cuts_cover_the_region_and_fit_one_pass() {
+        let audio = hum(600 * RATE, &[]);
+        for range in [
+            0..3 * RATE,
+            7..30 * RATE,
+            0..36 * RATE + 1,
+            5 * RATE..600 * RATE,
+        ] {
+            let parts = cut(&audio, range.clone());
+            assert_eq!(parts[0].start, range.start);
+            assert_eq!(parts.last().unwrap().end, range.end);
+            assert!(parts.windows(2).all(|w| w[0].end == w[1].start));
+            assert!(parts.iter().all(|p| (RATE..=30 * RATE).contains(&p.len())));
+        }
+    }
+
+    #[test]
     #[ignore = "requires COHERE_GGUF and SILERO_GGUF"]
     fn silence_with_one_tick_has_no_words() {
-        let model = std::env::var_os("COHERE_GGUF").unwrap();
-        let vad = std::env::var_os("SILERO_GGUF").unwrap();
-        let mut engine = Recognizer::open(Path::new(&model), Path::new(&vad)).unwrap();
+        let mut engine = engine();
         let mut pcm = vec![0; RATE * 2 * 10];
         for tick in [0, 1, 127] {
             pcm[RATE * 10] = tick;
@@ -278,6 +496,141 @@ mod tests {
             assert!(engine.decode(&pcm, "en", false).unwrap().is_empty());
         }
         assert!(engine.decode(&pcm, "unsupported", true).is_none());
+    }
+
+    // Speech from macOS, trimmed, at a peak in dBFS. Written to a file, never played.
+    fn say(text: &str, peak: f32) -> Vec<f32> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("cohere-{}-{n}.wav", std::process::id()));
+        let status = std::process::Command::new("say")
+            .args(["-v", "Ava (Premium)", "--file-format=WAVE"])
+            .args(["--data-format=LEI16@16000", "-o"])
+            .args([file.as_os_str(), text.as_ref()])
+            .status();
+        assert!(status.unwrap().success());
+        let wav = std::fs::read(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let audio: Vec<f32> = wav[data..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| f32::from(i16::from_le_bytes(pair)) / 32768.0)
+            .collect();
+        let start = audio.iter().position(|v| v.abs() > 0.01).unwrap();
+        let end = audio.iter().rposition(|v| v.abs() > 0.01).unwrap();
+        let audio = &audio[start.saturating_sub(800)..(end + 1600).min(audio.len())];
+        let gain = 10f32.powf(peak / 20.0) / audio.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+        audio.iter().map(|v| v * gain).collect()
+    }
+
+    // White noise with its peak in dBFS.
+    fn noise(seconds: usize, peak: f32) -> Vec<f32> {
+        let mut seed = 1u32;
+        let gain = 10f32.powf(peak / 20.0);
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        (0..seconds * RATE).map(|_| next() * gain).collect()
+    }
+
+    fn engine() -> Recognizer {
+        let model = std::env::var_os("COHERE_GGUF").unwrap();
+        let vad = std::env::var_os("SILERO_GGUF").unwrap();
+        Recognizer::open(Path::new(&model), Path::new(&vad)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires COHERE_GGUF, SILERO_GGUF and macOS speech"]
+    fn quiet_speech_after_a_long_pause_is_kept() {
+        let mut engine = engine();
+        let loud = say("The train leaves from platform nine.", -3.0);
+        let pause = || noise(4, -70.0);
+        for peak in [-40.0, -45.0] {
+            let quiet = say("Please send the blue folder to my brother tomorrow.", peak);
+            let sentence = "Please send the blue folder to my brother tomorrow.";
+            let after = [loud.clone(), pause(), quiet.clone(), pause()].concat();
+            let text = engine.recognize(&after, "en", false).unwrap().text;
+            assert!(
+                text.starts_with("The train") && text.ends_with(sentence),
+                "{text}"
+            );
+            let timed = engine.timed(&after, "en").unwrap();
+            let please = timed["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["text"] == "Please")
+                .unwrap();
+            let start = (loud.len() * 1000 / RATE + 4000) as i64;
+            assert!((please["t0"].as_i64().unwrap() - start).abs() < 400);
+            let before = [pause(), quiet, pause(), loud.clone()].concat();
+            let text = engine.recognize(&before, "en", false).unwrap().text;
+            assert!(
+                text.starts_with(sentence) && text.contains("The train"),
+                "{text}"
+            );
+        }
+        // Nothing is heard in the noise of a gap, or in a tap.
+        for peak in [-70.0, -50.0, -30.0] {
+            let mut audio = [noise(5, peak), loud.clone(), noise(5, peak)].concat();
+            audio[RATE..RATE + 16].fill(0.4);
+            let text = engine.recognize(&audio, "en", false).unwrap().text;
+            assert!(text.starts_with("The train") && text.len() < 40, "{text}");
+            assert!(
+                engine
+                    .recognize(&noise(10, peak), "en", false)
+                    .unwrap()
+                    .text
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires COHERE_GGUF, SILERO_GGUF and macOS speech"]
+    fn a_looping_clip_is_heard_to_its_end() {
+        let mut engine = engine();
+        let mut no = say("No.", -6.0);
+        no.truncate(RATE * 35 / 100);
+        no.resize(RATE * 43 / 100, 0.0);
+        let audio = [
+            no.repeat(50),
+            say("The train leaves from platform nine.", -6.0),
+        ]
+        .concat();
+        let options = RunOptions {
+            language: Some("en".to_owned()),
+            transcript_style: TranscriptStyle::Verbatim,
+            ..Default::default()
+        };
+        // Still the clip that needs it.
+        assert!(matches!(
+            engine.session.run(&audio, &options),
+            Err(Error::OutputTruncated { .. })
+        ));
+        let timed = engine.timed(&audio, "en").unwrap();
+        let words = timed["segments"].as_array().unwrap();
+        let count = |text: &str| text.to_lowercase().matches("no").count();
+        for text in [
+            timed["text"].as_str().unwrap(),
+            &engine.recognize(&audio, "en", false).unwrap().text,
+        ] {
+            assert!(
+                (47..=53).contains(&count(text)) && text.contains("train leaves"),
+                "{text}"
+            );
+        }
+        let time = |w: &Value, key: &str| w[key].as_i64().unwrap();
+        assert!(
+            words
+                .windows(2)
+                .all(|w| time(&w[0], "t0") <= time(&w[1], "t0"))
+        );
+        let train = words.iter().find(|w| w["text"] == "train").unwrap();
+        assert!((time(train, "t0") - 21_500).abs() < 600, "{train}");
     }
 
     #[test]

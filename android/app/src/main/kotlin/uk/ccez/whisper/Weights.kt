@@ -35,7 +35,8 @@ internal enum class Weights(
     }
 }
 
-internal fun java.io.InputStream.pcm(limit: Int): ByteArray? {
+/** Everything a caller sends, or null beyond [limit]. A broken pipe throws instead of looking like its end. */
+internal fun java.io.InputStream.bytes(limit: Int): ByteArray? {
     val result = java.io.ByteArrayOutputStream()
     val buf = ByteArray(16_384)
     while (true) {
@@ -44,5 +45,7 @@ internal fun java.io.InputStream.pcm(limit: Int): ByteArray? {
         if (n > limit - result.size()) return null
         result.write(buf, 0, n)
     }
-    return if (result.size() == 0 || result.size() % 2 != 0) null else result.toByteArray()
+    return result.toByteArray()
 }
+
+internal fun java.io.InputStream.pcm(limit: Int): ByteArray? = bytes(limit)?.takeIf { it.isNotEmpty() && it.size % 2 == 0 }
