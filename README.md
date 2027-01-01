@@ -62,6 +62,12 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
   each long pause at its own level, so quiet speech beside loud speech stays.
   Recognition always receives original samples. Where it loops to its length
   limit, that stretch is heard again in shorter parts, or the call fails.
+  For dictation, a pause of at least 200 ms can separate languages.
+  Models tries the phrases independently when each has sustained speech.
+  It keeps that reading only if each phrase is a substantial sentence,
+  the languages differ and the model gives each language outside the
+  keyboard hint at least 90% probability. Otherwise it uses the whole
+  recording for context. Timed calls always keep that context.
   Untimed calls recheck gaps with at least 550 ms of high-confidence
   speech and skip low rumbles. A recovered sentence, often in a second
   language, must fit between sentences or at either end. It needs at

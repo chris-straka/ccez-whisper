@@ -161,6 +161,8 @@ impl Recognizer {
             }
             let (part, whole) = if timed {
                 run(session, audio, &options)?
+            } else if let Some(split) = switched(session, detector, audio, &options) {
+                (split, true)
             } else {
                 complete(session, detector, audio, &options, 2)?
             };
@@ -174,6 +176,119 @@ impl Recognizer {
         })?;
         Ok(result)
     }
+}
+
+/// A single language hint can turn an entire sentence into plausible words
+/// in the wrong language. Try the phrases separately, retaining the ordinary
+/// contextual decode as the fallback for any ambiguity.
+fn switched(
+    session: &mut Session,
+    detector: &mut Detector,
+    audio: &[f32],
+    options: &RunOptions,
+) -> Option<Transcript> {
+    let parts = phrases(audio)?;
+    let speech = detector.clear_speech(audio)?;
+    for range in &parts {
+        if speech_in(&speech, range.start, range.end) < UNHEARD
+            || !has_detail(&audio[range.clone()])
+        {
+            return None;
+        }
+    }
+
+    let auto = RunOptions {
+        language: None,
+        ..options.clone()
+    };
+    let mut readings = Vec::with_capacity(parts.len());
+    for range in parts {
+        let samples = &audio[range];
+        let (part, intact) = run(session, samples, &auto).ok()?;
+        if !intact || !single_sentence(&part.text) {
+            return None;
+        }
+        readings.push((samples, part.language?, part.text));
+    }
+    let first = &readings.first()?.1;
+    if readings.iter().all(|(_, language, _)| language == first) {
+        return None;
+    }
+
+    let mut text = String::new();
+    for (samples, language, phrase) in &readings {
+        if Some(language) != options.language.as_ref() {
+            // Plain auto reports only the winning language. A singleton
+            // allowed list exposes its probability. Keep the original auto
+            // text because restricting the language also biases the words.
+            let check = RunOptions {
+                allowed_languages: Some(vec![language.clone()]),
+                ..auto.clone()
+            };
+            let (evidence, true) = run(session, samples, &check).ok()? else {
+                return None;
+            };
+            if !(0.90..=1.0).contains(&evidence.language_allowed_mass?) {
+                return None;
+            }
+        }
+        join(&mut text, phrase.trim());
+    }
+    Some(Transcript {
+        text,
+        language: Some(first.clone()),
+        ..Default::default()
+    })
+}
+
+fn single_sentence(text: &str) -> bool {
+    let body = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    sentence(text) && !body.contains(STOPS)
+}
+
+/// Look for at least 200 ms at 20 dB below the mean, leaving enough
+/// speech on each side. Divide the pause without discarding any samples.
+fn phrases(audio: &[f32]) -> Option<Vec<Range<usize>>> {
+    const STEP: usize = RATE / 100;
+    const MIN: usize = RATE * 8 / 10;
+    if !(2 * MIN..=ONE_PASS).contains(&audio.len()) {
+        return None;
+    }
+    let power = audio
+        .as_chunks::<STEP>()
+        .0
+        .iter()
+        .map(|frame| frame.iter().map(|x| x * x).sum::<f32>());
+    let floor = power.clone().sum::<f32>() / power.len() as f32 / 100.0;
+    let mut start = 0;
+    let mut ranges = vec![];
+    let mut quiet = 0;
+    for (i, level) in power.enumerate() {
+        if level < floor {
+            quiet += 1;
+            continue;
+        }
+        if quiet >= 20 {
+            let cut = (i - quiet / 2) * STEP;
+            if cut >= start + MIN && audio.len() - cut >= MIN {
+                ranges.push(start..cut);
+                start = cut;
+            }
+        }
+        quiet = 0;
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.push(start..audio.len());
+    Some(ranges)
+}
+
+fn speech_in(speech: &[Range<usize>], from: usize, to: usize) -> usize {
+    speech
+        .iter()
+        .map(|s| s.end.min(to).saturating_sub(s.start.max(from)))
+        .sum()
 }
 
 fn run(
@@ -373,11 +488,7 @@ fn unheard(
     let mut from = 0;
     for next in 0..=words.len() {
         let to = words.get(next).map_or(len, |w| w.start);
-        let missed: usize = speech
-            .iter()
-            .map(|s| s.end.min(to).saturating_sub(s.start.max(from)))
-            .sum();
-        if missed >= UNHEARD {
+        if speech_in(speech, from, to) >= UNHEARD {
             output.push((next, from..to));
         }
         from = from.max(words.get(next).map_or(len, |w| w.end));
@@ -645,6 +756,38 @@ mod tests {
                 append(&mut result, part, i * RATE..(i + 1) * RATE, false).unwrap();
             }
             assert_eq!(result.text, text);
+        }
+    }
+
+    #[test]
+    fn only_internal_pauses_separate_phrases() {
+        let mut audio = vec![0.25; 3 * RATE];
+        audio[..RATE / 4].fill(0.);
+        audio[2 * RATE..2 * RATE + RATE / 8].fill(0.);
+        audio[3 * RATE - RATE / 4..].fill(0.);
+        assert!(phrases(&audio).is_none());
+        audio[RATE..RATE + RATE / 5].fill(0.);
+        let cut = RATE + RATE / 10;
+        assert_eq!(phrases(&audio).unwrap(), [0..cut, cut..audio.len()]);
+        assert!(phrases(&[]).is_none());
+    }
+
+    #[test]
+    fn a_phrase_needs_one_substantial_sentence() {
+        for text in [
+            "When do we leave?",
+            "« Il arrive demain ! »",
+            "今天晚上给我打电话。",
+        ] {
+            assert!(single_sentence(text));
+        }
+        for text in [
+            "Hmm.",
+            "Yes yes yes.",
+            "Where is it? It's here.",
+            "我们明天见。今天太晚了。",
+        ] {
+            assert!(!single_sentence(text));
         }
     }
 
@@ -958,6 +1101,29 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires COHERE_GGUF, SILERO_GGUF and macOS speech"]
+    fn a_french_hint_does_not_rewrite_italian_and_german() {
+        let mut engine = engine();
+        let pause = || noise(1, -70.0)[..RATE / 3].to_vec();
+        let audio = [
+            say("We need two more chairs.", -9.0),
+            pause(),
+            say_as("Federica (Premium)", "Non ricordo il suo nome.", -9.0),
+            pause(),
+            say_as("Petra (Premium)", "Wir brauchen noch zwei Stühle.", -9.0),
+        ]
+        .concat();
+        let text = engine
+            .recognize(&audio, "fr", false)
+            .unwrap()
+            .text
+            .to_lowercase();
+        assert!(text.starts_with("we need"));
+        assert!(text.contains("non ricordo il suo nome"));
+        assert!(text.contains("wir brauchen noch zwei stühle"));
     }
 
     #[test]
