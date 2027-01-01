@@ -39,6 +39,7 @@ manifest=$(cargo metadata --locked --format-version 1 --filter-platform "$target
 src=$(dirname "$manifest")
 rsync -a "$src"/{CMakeLists.txt,cmake,ggml,include,src} "$work/source/"
 cp android-model-fd.h "$work/source/src/"
+cp android-q8.h "$work/source/ggml/src/ggml-cpu/llamafile/"
 # Keep Cohere v2 and Silero, read their descriptors directly and disable debugger spawning.
 patch -d "$work/source" -p1 -N -t -F0 < cohere-only.patch
 cmake -G Ninja -S "$work/source" -B "$work/native" \

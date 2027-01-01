@@ -40,6 +40,7 @@ pub struct Recognizer {
     session: Session,
     detector: Detector,
     languages: Vec<String>,
+    batch_phrases: bool,
 }
 
 impl Recognizer {
@@ -94,6 +95,8 @@ impl Recognizer {
             detector: Detector::open(vad_path)?,
             session,
             languages: caps.languages,
+            batch_phrases: cfg!(target_os = "android")
+                && model.variant() == "cohere-transcribe-2.0-nano",
         })
     }
 
@@ -170,10 +173,25 @@ impl Recognizer {
             }
             let (part, whole) = if timed {
                 run(session, audio, &options)?
-            } else if let Some(split) = switched(session, detector, audio, &options) {
-                (split, true)
             } else {
-                complete(session, detector, audio, &options, 2)?
+                // A rejected switch still needs word timings. Both checks use
+                // exactly the same high-confidence spans of this region.
+                let mut speech = None;
+                let split = phrases(audio).and_then(|parts| {
+                    speech = detector.clear_speech(audio);
+                    switched(
+                        session,
+                        audio,
+                        &options,
+                        parts,
+                        speech.as_deref()?,
+                        self.batch_phrases,
+                    )
+                });
+                match split {
+                    Some(part) => (part, true),
+                    None => complete(session, detector, audio, &options, 2, speech)?,
+                }
             };
             if options.language.is_none() && !part.text.trim().is_empty() {
                 options.language = part.language.clone().filter(|s| !s.is_empty());
@@ -192,15 +210,14 @@ impl Recognizer {
 /// contextual decode as the fallback for any ambiguity.
 fn switched(
     session: &mut Session,
-    detector: &mut Detector,
     audio: &[f32],
     options: &RunOptions,
+    parts: Vec<Range<usize>>,
+    speech: &[Range<usize>],
+    batch: bool,
 ) -> Option<Transcript> {
-    let parts = phrases(audio)?;
-    let speech = detector.clear_speech(audio)?;
     for range in &parts {
-        if speech_in(&speech, range.start, range.end) < UNHEARD
-            || !has_detail(&audio[range.clone()])
+        if speech_in(speech, range.start, range.end) < UNHEARD || !has_detail(&audio[range.clone()])
         {
             return None;
         }
@@ -210,14 +227,32 @@ fn switched(
         language: None,
         ..options.clone()
     };
+    // Android Nano checks the languages together before generating text.
+    // Bound the number of simultaneous decoder caches. Longer sequences
+    // and models with larger caches keep the one-at-a-time path.
     let mut readings = Vec::with_capacity(parts.len());
-    for range in parts {
-        let samples = &audio[range];
-        let (part, intact) = run(session, samples, &auto).ok()?;
-        if !intact || !single_sentence(&part.text) {
+    if batch && parts.len() <= 4 {
+        let clips: Vec<_> = parts.into_iter().map(|r| &audio[r]).collect();
+        let results = session.run_batch(&clips, &auto).ok()?;
+        if results.len() != clips.len() {
             return None;
         }
-        readings.push((samples, part));
+        for (samples, result) in clips.into_iter().zip(results) {
+            let part = result.ok()?;
+            if !single_sentence(&part.text) {
+                return None;
+            }
+            readings.push((samples, part));
+        }
+    } else {
+        for range in parts {
+            let samples = &audio[range];
+            let (part, intact) = run(session, samples, &auto).ok()?;
+            if !intact || !single_sentence(&part.text) {
+                return None;
+            }
+            readings.push((samples, part));
+        }
     }
     let first = readings.first()?.1.language.as_ref()?;
     if readings
@@ -334,6 +369,7 @@ fn complete(
     audio: &[f32],
     options: &RunOptions,
     depth: usize,
+    speech: Option<Vec<Range<usize>>>,
 ) -> Result<(Transcript, bool), Failure> {
     if depth == 0 || audio.len() > ONE_PASS {
         return run(session, audio, options);
@@ -352,7 +388,9 @@ fn complete(
     let Some(at) = places(&part.text, &part.words) else {
         return Ok((part, whole));
     };
-    let speech = detector.clear_speech(audio).ok_or(Failure::Engine)?;
+    let speech = speech
+        .or_else(|| detector.clear_speech(audio))
+        .ok_or(Failure::Engine)?;
     let times: Vec<_> = part
         .words
         .iter()
@@ -376,7 +414,7 @@ fn complete(
         if !between(&part.text, place) || !has_detail(missing) {
             continue;
         }
-        let (found, whole) = complete(session, detector, missing, &anywhere, depth - 1)?;
+        let (found, whole) = complete(session, detector, missing, &anywhere, depth - 1, None)?;
         if !whole {
             continue;
         }
@@ -1083,6 +1121,48 @@ mod tests {
         let model = std::env::var_os("COHERE_GGUF").unwrap();
         let vad = std::env::var_os("SILERO_GGUF").unwrap();
         Recognizer::open(Path::new(&model), Path::new(&vad)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires COHERE_GGUF, SILERO_GGUF and macOS speech"]
+    fn phrase_batch_preserves_context_and_switches() {
+        let mut engine = engine();
+        let first = say("My nephew lent me his bicycle.", -9.0);
+        for (second, mixed) in [
+            (say("The brakes work very well.", -9.0), false),
+            (
+                say_as("Petra (Premium)", "Wir brauchen noch zwei Stühle.", -9.0),
+                true,
+            ),
+        ] {
+            let audio = [first.clone(), vec![0.0; RATE / 2], second].concat();
+            let parts = phrases(&audio).unwrap();
+            assert_eq!(parts.len(), 2);
+            let speech = engine.detector.clear_speech(&audio).unwrap();
+            let options = RunOptions {
+                language: Some("en".into()),
+                transcript_style: TranscriptStyle::Verbatim,
+                ..Default::default()
+            };
+            let mut read = |batch| {
+                switched(
+                    &mut engine.session,
+                    &audio,
+                    &options,
+                    parts.clone(),
+                    &speech,
+                    batch,
+                )
+                .map(|part| (part.language, part.text))
+            };
+            let independent = read(false);
+            assert_eq!(independent.is_some(), mixed);
+            assert!(read(true) == independent);
+            engine.batch_phrases = false;
+            let contextual = engine.recognize(&audio, "en", false).unwrap();
+            engine.batch_phrases = true;
+            assert!(engine.recognize(&audio, "en", false).unwrap().text == contextual.text);
+        }
     }
 
     #[test]

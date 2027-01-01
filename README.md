@@ -71,6 +71,11 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
   On Android, Models reuses the scores from language detection and the
   CPU workers from the previous decoding step. The workers sleep when
   idle and are released when the engine unloads.
+  For two to four phrases, Android Nano checks the languages together.
+  If they agree, it skips generating the individual transcripts and
+  reads the whole recording. Both checks share the speech detector's
+  results for that region. On phones with Arm I8MM, Q8 matrix products
+  keep the same four partial sums and rounding order as the dot products.
   Untimed calls recheck gaps with at least 550 ms of high-confidence
   speech and skip low rumbles. A recovered sentence, often in a second
   language, must fit between sentences or at either end. It needs at

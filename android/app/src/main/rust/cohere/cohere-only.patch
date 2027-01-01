@@ -72,7 +72,35 @@
 +    FILE * file = open_model_stream(fname);
 --- a/src/arch/cohere_v2/model.cpp
 +++ b/src/arch/cohere_v2/model.cpp
-@@ -1358,2 +1358,6 @@
+@@ -1035,2 +1035,15 @@
+         }
++        // The only plain-auto batch in this Android library is the
++        // dictation switch check. Equal winners always mean a contextual
++        // decode in Rust. Leave these disposable phrase texts empty.
++        if (B > 1 && req.lang_scores && !outs.front().lang_scores.empty()) {
++            const auto winner = [](const StreamOut & out) {
++                const auto & scores = out.lang_scores;
++                return std::max_element(scores.begin(), scores.end()) - scores.begin();
++            };
++            const auto first = winner(outs.front());
++            if (std::all_of(outs.begin() + 1, outs.end(), [&](const auto & out) { return winner(out) == first; })) {
++                return TRANSCRIBE_OK;
++            }
++        }
+         if (req.probe_only) {
+@@ -1080,2 +1093,7 @@
+             toks.push_back(outs[b].generated.back());
++            // Keep single-token projections on the same Q8 vector kernel
++            // as independent phrases. A wider batch changes rounding.
++            if (req.lang_scores && B > 1) {
++                break;
++            }
+         }
+@@ -1175,2 +1193,3 @@
+         }
++        still.insert(still.end(), active.begin() + nb, active.end());
+         active.swap(still);
+@@ -1358,2 +1377,6 @@
          out.detected_language = hp.prompt_languages[best];
 +        // In this private Android build expose the winning language's mass
 +        // on plain auto too. Reuse the scores without changing the prompt.
@@ -112,3 +140,29 @@
 +        ctx->threadpool = ctx->owned_pool;
 +    }
      ctx->n_threads = n_threads;
+--- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -57,2 +57,4 @@
+ #include <array>
++#include <asm/hwcap.h>
++#include <sys/auxv.h>
+ #include <type_traits>
+@@ -4311,2 +4313,3 @@
+ #endif
++#include "android-q8.h"
+ } // namespace
+@@ -4613,2 +4616,14 @@
+ #elif defined(__ARM_FEATURE_DOTPROD)
++        static const bool i8mm = (getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0;
++        if (i8mm && n >= 8 && m % 4 == 0 && k > 0 && k <= android_q8::max_blocks) {
++            const int64_t cols = n / 4 * 4;
++            android_q8::multiply(params, m, cols, static_cast<int>(k), (const block_q8_0 *)A, lda,
++                                 (const block_q8_0 *)B, ldb, (float *)C, ldc);
++            if (cols == n) {
++                return true;
++            }
++            B = (const block_q8_0 *)B + cols * ldb;
++            C = (float *)C + cols * ldc;
++            n -= cols;
++        }
+         tinyBLAS_Q0_ARM<block_q8_0> tb{
