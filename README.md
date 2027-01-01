@@ -62,6 +62,8 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
   each long pause at its own level, so quiet speech beside loud speech stays.
   Recognition always receives original samples. Where it loops to its length
   limit, that stretch is heard again in shorter parts, or the call fails.
+  Untimed calls also hear again, on its own, any speech that got no words,
+  such as a sentence in a second language.
 * Both [Cohere speech models](https://docs.cohere.com/v2/docs/transcribe)
   support en, fr, de, it, es, pt, el, nl, pl, zh (Mandarin), ja, ko, vi
   and ar. Use Whisper for other languages. No engine switch is automatic.

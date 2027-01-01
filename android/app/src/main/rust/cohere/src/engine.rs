@@ -159,13 +159,10 @@ impl Recognizer {
             if retry && detector.regions(audio).ok_or(Failure::Engine)?.is_empty() {
                 return Ok(());
             }
-            let (part, whole) = match session.run(audio, &options) {
-                Ok(part) => (part, !session.was_truncated()),
-                Err(
-                    Error::OutputTruncated { partial, .. }
-                    | Error::OutputRepetition { partial, .. },
-                ) => (partial.map(|p| *p).unwrap_or_default(), false),
-                Err(_) => return Err(Failure::Engine),
+            let (part, whole) = if timed {
+                run(session, audio, &options)?
+            } else {
+                complete(session, detector, audio, &options, 2)?
             };
             if options.language.is_none() && !part.text.trim().is_empty() {
                 options.language = part.language.clone().filter(|s| !s.is_empty());
@@ -177,6 +174,144 @@ impl Recognizer {
         })?;
         Ok(result)
     }
+}
+
+fn run(
+    session: &mut Session,
+    audio: &[f32],
+    options: &RunOptions,
+) -> Result<(Transcript, bool), Failure> {
+    match session.run(audio, options) {
+        Ok(part) => Ok((part, !session.was_truncated())),
+        Err(Error::OutputTruncated { partial, .. } | Error::OutputRepetition { partial, .. }) => {
+            Ok((partial.map(|p| *p).unwrap_or_default(), false))
+        }
+        Err(_) => Err(Failure::Engine),
+    }
+}
+
+// Where two languages share a breath the decoder can leave a whole sentence
+// out. Words always cover speech to within 400 ms, and a lost sentence leaves
+// more than 690 (250 synthetic clips, seven voices, 2027-01-01).
+const UNHEARD: usize = RATE * 55 / 100;
+const ONE_PASS: usize = 30 * RATE;
+
+/// Hear a region, then any speech in it that got no words, each on its own.
+fn complete(
+    session: &mut Session,
+    detector: &mut Detector,
+    audio: &[f32],
+    options: &RunOptions,
+    depth: usize,
+) -> Result<(Transcript, bool), Failure> {
+    if depth == 0 || audio.len() > ONE_PASS {
+        return run(session, audio, options);
+    }
+    let timed = RunOptions {
+        timestamps: TimestampKind::Word,
+        ..options.clone()
+    };
+    let (mut part, whole) = match run(session, audio, &timed) {
+        Err(_) => return run(session, audio, options),
+        Ok(heard) => heard,
+    };
+    let speech = detector.speech(audio).ok_or(Failure::Engine)?;
+    if !whole || part.words.is_empty() {
+        return Ok((part, whole));
+    }
+    let Some(at) = places(&part.text, &part.words) else {
+        return Ok((part, whole));
+    };
+    let times: Vec<_> = part
+        .words
+        .iter()
+        .map(|w| {
+            // No word takes this long. It was stretched over a lost sentence.
+            let end = if w.t1_ms - w.t0_ms >= 1800 {
+                w.t0_ms + 700
+            } else {
+                w.t1_ms
+            };
+            samples(w.t0_ms, audio.len())..samples(end, audio.len())
+        })
+        .collect();
+    let anywhere = RunOptions {
+        language: None,
+        ..options.clone()
+    };
+    for (next, gap) in unheard(&speech, &times, audio.len()).into_iter().rev() {
+        let (found, whole) = complete(session, detector, &audio[gap], &anywhere, depth - 1)?;
+        if whole {
+            let place = at.get(next).copied().unwrap_or(part.text.len());
+            part.text = insert(&part.text, place, &found.text);
+        }
+    }
+    Ok((part, whole))
+}
+
+fn samples(ms: i64, len: usize) -> usize {
+    (ms.max(0) as usize * (RATE / 1000)).min(len)
+}
+
+/// Stretches without words that hold speech, and the word each one precedes.
+fn unheard(
+    speech: &[Range<usize>],
+    words: &[Range<usize>],
+    len: usize,
+) -> Vec<(usize, Range<usize>)> {
+    let mut output = vec![];
+    let mut from = 0;
+    for next in 0..=words.len() {
+        let to = words.get(next).map_or(len, |w| w.start);
+        let missed: usize = speech
+            .iter()
+            .map(|s| s.end.min(to).saturating_sub(s.start.max(from)))
+            .sum();
+        if missed >= UNHEARD {
+            output.push((next, from..to));
+        }
+        from = from.max(words.get(next).map_or(len, |w| w.end));
+    }
+    output
+}
+
+/// Where each timed word starts in the text. None if they don't line up.
+fn places(text: &str, words: &[Word]) -> Option<Vec<usize>> {
+    let mut from = 0;
+    words
+        .iter()
+        .map(|w| {
+            let word = w.text.trim();
+            let at = from + text[from..].find(word)?;
+            from = at + word.len();
+            // Its opening marks belong to it: ¿ or a quote.
+            let before = text[..at].trim_end_matches(|c: char| {
+                !c.is_whitespace()
+                    && matches!(
+                        get_general_category(c),
+                        GeneralCategory::OpenPunctuation | GeneralCategory::InitialPunctuation
+                    )
+                    || matches!(c, '¿' | '¡')
+            });
+            Some(before.len())
+        })
+        .collect()
+}
+
+fn insert(text: &str, at: usize, found: &str) -> String {
+    let mut output = String::new();
+    for piece in [&text[..at], found, &text[at..]] {
+        join(&mut output, piece.trim());
+    }
+    output
+}
+
+fn join(text: &mut String, next: &str) {
+    let beside = [text.chars().last(), next.chars().next()];
+    if beside.iter().all(Option::is_some) && !beside.into_iter().flatten().any(unspaced) {
+        text.push(' ');
+    }
+    text.push_str(next);
 }
 
 // The decoder can repeat itself to its length limit ("no" forty times), which
@@ -266,11 +401,7 @@ fn append(
     if result.language.is_none() {
         result.language = part.language;
     }
-    let beside = [result.text.chars().last(), text.chars().next()];
-    if beside[0].is_some() && !beside.into_iter().flatten().any(unspaced) {
-        result.text.push(' ');
-    }
-    result.text.push_str(text);
+    join(&mut result.text, text);
     Some(())
 }
 
@@ -407,6 +538,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn speech_without_words_is_found_and_goes_back_in_place() {
+        let s = |ms: usize| ms * RATE / 1000;
+        let speech = [s(200)..s(2000), s(2100)..s(4000), s(4500)..s(6000)];
+        let words = [s(200)..s(900), s(1000)..s(1900), s(4500)..s(5400)];
+        // The second sentence, and the trailing 600 ms.
+        assert_eq!(
+            unheard(&speech, &words, s(6200)),
+            [(2, s(1900)..s(4500)), (3, s(5400)..s(6200))]
+        );
+        // Ordinary slack around words is nothing.
+        assert!(unheard(&speech[..1], &words[..2], s(2400)).is_empty());
+
+        let text = "Hola Anna. ¿Vienes hoy?";
+        let heard = transcript(text, &["Hola", "Anna", "Vienes", "hoy"]);
+        let at = places(text, &heard.words).unwrap();
+        assert_eq!(
+            insert(text, at[2], "See you."),
+            "Hola Anna. See you. ¿Vienes hoy?"
+        );
+        assert_eq!(insert(text, 0, "Hi!"), "Hi! Hola Anna. ¿Vienes hoy?");
+        assert_eq!(insert("你好。", 9, "你吃饭了吗？"), "你好。你吃饭了吗？");
+        assert_eq!(insert(text, text.len(), ""), text);
+        assert!(places("Hola", &heard.words).is_none());
+    }
+
     // Hum with a silent tenth of a second around each of `pauses`.
     fn hum(len: usize, pauses: &[usize]) -> Vec<f32> {
         let mut audio: Vec<f32> = (0..len).map(|i| (i as f32 * 0.1).sin() * 0.1).collect();
@@ -500,11 +657,15 @@ mod tests {
 
     // Speech from macOS, trimmed, at a peak in dBFS. Written to a file, never played.
     fn say(text: &str, peak: f32) -> Vec<f32> {
+        say_as("Ava (Premium)", text, peak)
+    }
+
+    fn say_as(voice: &str, text: &str, peak: f32) -> Vec<f32> {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = std::env::temp_dir().join(format!("cohere-{}-{n}.wav", std::process::id()));
         let status = std::process::Command::new("say")
-            .args(["-v", "Ava (Premium)", "--file-format=WAVE"])
+            .args(["-v", voice, "--file-format=WAVE"])
             .args(["--data-format=LEI16@16000", "-o"])
             .args([file.as_os_str(), text.as_ref()])
             .status();
@@ -587,6 +748,26 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires COHERE_GGUF, SILERO_GGUF and macOS speech"]
+    fn both_languages_in_one_breath_are_kept() {
+        let mut engine = engine();
+        let (en, fr) = (
+            "Please send the blue folder to my brother tomorrow.",
+            "Je voudrais réserver une table pour quatre personnes ce soir.",
+        );
+        let parts = [
+            say(en, -6.0),
+            noise(1, -70.0)[..RATE / 4].to_vec(),
+            say_as("Audrey (Premium)", fr, -6.0),
+        ];
+        let text = engine.recognize(&parts.concat(), "fr", false).unwrap().text;
+        assert_eq!(text, format!("{en} {fr}"));
+        // One language stays as it was heard in one pass.
+        let alone = engine.recognize(&parts[2], "fr", false).unwrap().text;
+        assert_eq!(alone, fr);
     }
 
     #[test]

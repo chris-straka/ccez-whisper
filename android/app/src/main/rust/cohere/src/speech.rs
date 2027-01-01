@@ -53,6 +53,11 @@ impl Detector {
         Some(regions(&spans, audio.len()))
     }
 
+    /// Where somebody speaks, to the millisecond, without context.
+    pub fn speech(&mut self, audio: &[f32]) -> Option<Vec<Range<usize>>> {
+        self.spans(audio, level(audio))
+    }
+
     fn spans(&mut self, audio: &[f32], peak: f32) -> Option<Vec<Range<usize>>> {
         // Fast path for zeroes and isolated quantization ticks. No broad
         // volume cutoff: a soft spoken answer can still be legitimate.
