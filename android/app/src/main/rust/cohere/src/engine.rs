@@ -103,11 +103,8 @@ impl Recognizer {
             } else {
                 TimestampKind::None
             },
-            transcript_style: if timed {
-                TranscriptStyle::Default
-            } else {
-                TranscriptStyle::Clean
-            },
+            // Keep every word. Clean drops fillers and false starts.
+            transcript_style: TranscriptStyle::Verbatim,
             ..Default::default()
         };
         let mut result = Transcript::default();

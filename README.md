@@ -51,7 +51,7 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
   `segments` with `t0`, `t1` in milliseconds and `text`. Cohere also returns
   the complete `text`. Use that field for characters without a reliable
   time. Preserve measured word starts for replay. Untimed replies are plain
-  text. Cohere's clean dictation mode accepts up to 600 seconds.
+  text, word for word, and accept up to 600 seconds.
 * For both Cohere variants, the bundled Silero VAD checks for speech
   locally. Silent input succeeds with an empty string for dictation or
   empty `text` and `segments` for timing. Long pauses keep their original
