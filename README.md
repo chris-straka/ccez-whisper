@@ -68,6 +68,9 @@ receives no API keys, grants, prompts, vocabulary or server addresses.
   the languages differ and the model gives each language outside the
   keyboard hint at least 90% probability. Otherwise it uses the whole
   recording for context. Timed calls always keep that context.
+  On Android, Models reuses the scores from language detection and the
+  CPU workers from the previous decoding step. The workers sleep when
+  idle and are released when the engine unloads.
   Untimed calls recheck gaps with at least 550 ms of high-confidence
   speech and skip low rumbles. A recovered sentence, often in a second
   language, must fit between sentences or at either end. It needs at

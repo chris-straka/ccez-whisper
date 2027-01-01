@@ -70,3 +70,45 @@
 @@ -1005 +1006 @@
 -    FILE * file = ggml_fopen(fname, "rb");
 +    FILE * file = open_model_stream(fname);
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -1358,2 +1358,6 @@
+         out.detected_language = hp.prompt_languages[best];
++        // In this private Android build expose the winning language's mass
++        // on plain auto too. Reuse the scores without changing the prompt.
++        out.language_allowed_mass = transcribe::allowed::pick(
++            scores.data(), scores.size(), { static_cast<int>(best) }, -1, 0.0f, false).mass;
+     }
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -100,2 +100,3 @@
+     int                 n_threads;
++    ggml_threadpool_t   owned_pool = nullptr;
+     ggml_threadpool_t   threadpool;
+@@ -119,2 +120,5 @@
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
++    if (cpu_ctx->owned_pool) {
++        ggml_threadpool_free(cpu_ctx->owned_pool);
++    }
+     delete[] cpu_ctx->work_data;
+@@ -256,2 +260,20 @@
+     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
++    // Keep the workers alive across the encoder and per-token decoder
++    // graphs. Leave caller-supplied pools under their original ownership.
++    if (ctx->owned_pool && ctx->n_threads != n_threads) {
++        if (ctx->threadpool == ctx->owned_pool) {
++            ctx->threadpool = nullptr;
++        }
++        ggml_threadpool_free(ctx->owned_pool);
++        ctx->owned_pool = nullptr;
++    }
++    if (!ctx->threadpool && n_threads > 1) {
++        if (!ctx->owned_pool) {
++            auto params = ggml_threadpool_params_default(n_threads);
++            // Poll briefly across adjacent token steps, then sleep.
++            params.poll = 1;
++            ctx->owned_pool = ggml_threadpool_new(&params);
++        }
++        ctx->threadpool = ctx->owned_pool;
++    }
+     ctx->n_threads = n_threads;

@@ -77,7 +77,16 @@ impl Recognizer {
         }
         let session = model
             .session_with(&SessionOptions {
-                n_threads: if cfg!(feature = "metal") { 3 } else { 4 },
+                n_threads: if cfg!(feature = "metal") {
+                    3
+                } else if cfg!(target_os = "android")
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8)
+                {
+                    // Using every core slowed down the parallel matrix operations.
+                    6
+                } else {
+                    4
+                },
                 ..Default::default()
             })
             .ok()?;
@@ -208,37 +217,45 @@ fn switched(
         if !intact || !single_sentence(&part.text) {
             return None;
         }
-        readings.push((samples, part.language?, part.text));
+        readings.push((samples, part));
     }
-    let first = &readings.first()?.1;
-    if readings.iter().all(|(_, language, _)| language == first) {
+    let first = readings.first()?.1.language.as_ref()?;
+    if readings
+        .iter()
+        .all(|(_, part)| part.language.as_ref() == Some(first))
+    {
         return None;
     }
 
     let mut text = String::new();
-    for (samples, language, phrase) in &readings {
-        if Some(language) != options.language.as_ref() {
-            // Plain auto reports only the winning language. A singleton
-            // allowed list exposes its probability. Keep the original auto
-            // text because restricting the language also biases the words.
-            let check = RunOptions {
-                allowed_languages: Some(vec![language.clone()]),
-                ..auto.clone()
-            };
-            let (evidence, true) = run(session, samples, &check).ok()? else {
-                return None;
-            };
-            if !(0.90..=1.0).contains(&evidence.language_allowed_mass?) {
-                return None;
-            }
+    for (samples, part) in &readings {
+        let language = part.language.as_ref()?;
+        if Some(language) != options.language.as_ref()
+            && !confident(part.language_allowed_mass, || {
+                let check = RunOptions {
+                    allowed_languages: Some(vec![language.clone()]),
+                    ..auto.clone()
+                };
+                let (evidence, intact) = run(session, samples, &check).ok()?;
+                intact.then_some(evidence.language_allowed_mass?)
+            })
+        {
+            return None;
         }
-        join(&mut text, phrase.trim());
+        join(&mut text, part.text.trim());
     }
     Some(Transcript {
         text,
         language: Some(first.clone()),
         ..Default::default()
     })
+}
+
+/// Android returns the winning language's probability during auto detection.
+/// Unpatched builds need a second pass restricted to that one language.
+fn confident(mass: Option<f32>, probe: impl FnOnce() -> Option<f32>) -> bool {
+    mass.or_else(probe)
+        .is_some_and(|p| (0.90..=1.0).contains(&p))
 }
 
 fn single_sentence(text: &str) -> bool {
@@ -770,6 +787,18 @@ mod tests {
         let cut = RATE + RATE / 10;
         assert_eq!(phrases(&audio).unwrap(), [0..cut, cut..audio.len()]);
         assert!(phrases(&[]).is_none());
+    }
+
+    #[test]
+    fn use_the_original_language_scores_if_available() {
+        let unexpected = || panic!("unnecessary second decode");
+        assert!(confident(Some(0.90), unexpected));
+        for p in [0.89, f32::NAN, 1.01] {
+            assert!(!confident(Some(p), unexpected));
+        }
+        assert!(confident(None, || Some(0.95)));
+        assert!(!confident(None, || Some(0.65)));
+        assert!(!confident(None, || None));
     }
 
     #[test]
